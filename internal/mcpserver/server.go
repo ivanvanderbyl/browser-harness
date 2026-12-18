@@ -293,7 +293,7 @@ func registerTools(srv *mcp.Server, backend Backend) {
 		Name:        "browser_scroll",
 		Description: "Scroll the active tab by (delta_x, delta_y) CSS pixels using mouseWheel.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in scrollInput) (*mcp.CallToolResult, any, error) {
-		var res map[string]any
+		var res harness.ScrollResult
 		if err := backend.Call(ctx, "input.scroll", daemon.ScrollParams{DeltaX: in.DeltaX, DeltaY: in.DeltaY}, &res); err != nil {
 			return toolError(err)
 		}

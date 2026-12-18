@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	cdpc "github.com/chromedp/cdproto/cdp"
@@ -264,6 +265,15 @@ func resolveKeySpec(k string) (keySpec, bool) {
 	return keySpec{key: k, text: k}, true
 }
 
+// ScrollResult describes the active tab's scroll position after a Scroll operation.
+type ScrollResult struct {
+	TargetID     string  `json:"targetId"`
+	URL          string  `json:"url"`
+	ScrollX      float64 `json:"scrollX"`
+	ScrollY      float64 `json:"scrollY"`
+	ScrollHeight float64 `json:"scrollHeight"`
+}
+
 type mouseWheelParams struct {
 	Type   input.DispatchMouseEventType `json:"type"`
 	X      float64                      `json:"x"`
@@ -272,30 +282,117 @@ type mouseWheelParams struct {
 	DeltaY float64                      `json:"deltaY"`
 }
 
-// Scroll dispatches a mouseWheel event at the center of the viewport.
+const scrollStateExpr = `(() => ({
+  url: location.href,
+  w: window.innerWidth || 800,
+  h: window.innerHeight || 600,
+  scrollX: window.scrollX || 0,
+  scrollY: window.scrollY || 0,
+  scrollHeight: Math.max(
+    document.documentElement ? document.documentElement.scrollHeight : 0,
+    document.body ? document.body.scrollHeight : 0
+  )
+}))()`
+
+// Scroll dispatches a mouseWheel event at the center of the viewport (with scrollBy fallback if unfocused).
 func (h *Harness) Scroll(ctx context.Context, dx, dy float64) error {
-	sess, _, err := h.ActiveSession(ctx)
+	_, err := h.ScrollInfo(ctx, dx, dy)
+	return err
+}
+
+// ScrollInfo scrolls the active tab by (dx, dy) and returns the resulting scroll position.
+func (h *Harness) ScrollInfo(ctx context.Context, dx, dy float64) (*ScrollResult, error) {
+	sess, tid, err := h.ActiveSession(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	var vp struct {
-		W float64 `json:"w"`
-		H float64 `json:"h"`
+
+	type scrollState struct {
+		URL          string  `json:"url"`
+		W            float64 `json:"w"`
+		H            float64 `json:"h"`
+		ScrollX      float64 `json:"scrollX"`
+		ScrollY      float64 `json:"scrollY"`
+		ScrollHeight float64 `json:"scrollHeight"`
 	}
-	if err := h.EvalInto(ctx, `({w: window.innerWidth || 800, h: window.innerHeight || 600})`, &vp); err != nil {
-		vp.W, vp.H = 800, 600
+
+	before := scrollState{W: 800, H: 600}
+	_ = h.EvalInto(ctx, scrollStateExpr, &before)
+	if before.W <= 0 {
+		before.W = 800
 	}
+	if before.H <= 0 {
+		before.H = 600
+	}
+
 	// Send explicit deltaX and deltaY without omitempty/omitzero: Chrome rejects mouseWheel if either key is omitted.
 	if err := sess.Call(ctx, input.CommandDispatchMouseEvent, mouseWheelParams{
 		Type:   input.DispatchMouseEventTypeMouseWheel,
-		X:      vp.W / 2,
-		Y:      vp.H / 2,
+		X:      before.W / 2,
+		Y:      before.H / 2,
 		DeltaX: dx,
 		DeltaY: dy,
 	}, nil); err != nil {
-		return fmt.Errorf("mouseWheel: %w", err)
+		return nil, fmt.Errorf("mouseWheel: %w", err)
 	}
-	return nil
+
+	// Give Blink a brief tick to commit wheel scroll before checking scrollY.
+	select {
+	case <-time.After(30 * time.Millisecond):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	after := before
+	_ = h.EvalInto(ctx, scrollStateExpr, &after)
+
+	if (dx != 0 || dy != 0) && after.ScrollX == before.ScrollX && after.ScrollY == before.ScrollY {
+		fallbackExpr := fmt.Sprintf(`((dx, dy, cx, cy) => {
+			const bx = window.scrollX || 0, by = window.scrollY || 0;
+			window.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+			let sx = window.scrollX || 0, sy = window.scrollY || 0;
+			let sh = Math.max(
+				document.documentElement ? document.documentElement.scrollHeight : 0,
+				document.body ? document.body.scrollHeight : 0
+			);
+			if (sx === bx && sy === by) {
+				let el = document.elementFromPoint(cx, cy);
+				while (el && el !== document.documentElement) {
+					const st = getComputedStyle(el);
+					const canY = (st.overflowY === 'auto' || st.overflowY === 'scroll') && el.scrollHeight > el.clientHeight;
+					const canX = (st.overflowX === 'auto' || st.overflowX === 'scroll') && el.scrollWidth > el.clientWidth;
+					if (canY || canX) {
+						const prevTop = el.scrollTop, prevLeft = el.scrollLeft;
+						el.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+						if (el.scrollTop !== prevTop || el.scrollLeft !== prevLeft) {
+							sx = el.scrollLeft;
+							sy = el.scrollTop;
+							sh = el.scrollHeight;
+							break;
+						}
+					}
+					el = el.parentElement;
+				}
+			}
+			return { url: location.href, scrollX: sx, scrollY: sy, scrollHeight: sh };
+		})(%v, %v, %v, %v)`, dx, dy, before.W/2, before.H/2)
+
+		var fb scrollState
+		if err := h.EvalInto(ctx, fallbackExpr, &fb); err == nil {
+			after.URL = fb.URL
+			after.ScrollX = fb.ScrollX
+			after.ScrollY = fb.ScrollY
+			after.ScrollHeight = fb.ScrollHeight
+		}
+	}
+
+	return &ScrollResult{
+		TargetID:     string(tid),
+		URL:          after.URL,
+		ScrollX:      after.ScrollX,
+		ScrollY:      after.ScrollY,
+		ScrollHeight: after.ScrollHeight,
+	}, nil
 }
 
 // UploadFiles sets file paths on an <input type="file"> matching selector via DOM.setFileInputFiles.

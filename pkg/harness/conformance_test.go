@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"image"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -231,6 +232,7 @@ func TestWaitForNetworkIdleActiveSessionFiltering(t *testing.T) {
 func TestScrollAlwaysSendsBothDeltaXAndDeltaY(t *testing.T) {
 	var mu sync.Mutex
 	var rawParams []map[string]any
+	var evalCount atomic.Int32
 
 	h := startMockHarnessCDP(t, func(conn *websocket.Conn, wmu *sync.Mutex, msg mockFrame) {
 		switch msg.Method {
@@ -242,9 +244,17 @@ func TestScrollAlwaysSendsBothDeltaXAndDeltaY(t *testing.T) {
 		case "Target.attachToTarget":
 			reply(conn, wmu, mockFrame{ID: msg.ID, Result: map[string]any{"sessionId": "S1"}})
 		case "Runtime.evaluate":
+			n := evalCount.Add(1)
+			val := map[string]any{"url": "https://example.com", "w": 800, "h": 600, "scrollX": 0, "scrollY": 0, "scrollHeight": 2000}
+			switch n {
+			case 2:
+				val["scrollY"] = 400
+			case 4:
+				val["scrollX"] = 200
+			}
 			reply(conn, wmu, mockFrame{
 				ID:     msg.ID,
-				Result: map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"w": 800, "h": 600}}},
+				Result: map[string]any{"result": map[string]any{"type": "object", "value": val}},
 			})
 		case "Input.dispatchMouseEvent":
 			var p map[string]any
@@ -257,8 +267,13 @@ func TestScrollAlwaysSendsBothDeltaXAndDeltaY(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	require.NoError(t, h.Scroll(ctx, 0, 400))
-	require.NoError(t, h.Scroll(ctx, 200, 0))
+	res1, err := h.ScrollInfo(ctx, 0, 400)
+	require.NoError(t, err)
+	assert.Equal(t, float64(400), res1.ScrollY)
+
+	res2, err := h.ScrollInfo(ctx, 200, 0)
+	require.NoError(t, err)
+	assert.Equal(t, float64(200), res2.ScrollX)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -273,4 +288,77 @@ func TestScrollAlwaysSendsBothDeltaXAndDeltaY(t *testing.T) {
 	assert.Equal(t, float64(400), rawParams[0]["deltaY"])
 	assert.Equal(t, float64(200), rawParams[1]["deltaX"])
 	assert.Equal(t, float64(0), rawParams[1]["deltaY"])
+}
+
+func TestScrollFallsBackToScrollByWhenUnchanged(t *testing.T) {
+	var sawScrollBy atomic.Bool
+
+	h := startMockHarnessCDP(t, func(conn *websocket.Conn, wmu *sync.Mutex, msg mockFrame) {
+		switch msg.Method {
+		case "Target.getTargets":
+			reply(conn, wmu, mockFrame{
+				ID:     msg.ID,
+				Result: map[string]any{"targetInfos": []map[string]any{{"targetId": "T1", "type": "page", "url": "https://example.com"}}},
+			})
+		case "Target.attachToTarget":
+			reply(conn, wmu, mockFrame{ID: msg.ID, Result: map[string]any{"sessionId": "S1"}})
+		case "Runtime.evaluate":
+			var p struct {
+				Expression string `json:"expression"`
+			}
+			_ = json.Unmarshal(msg.Params, &p)
+			val := map[string]any{"url": "https://example.com", "w": 800, "h": 600, "scrollX": 0, "scrollY": 0, "scrollHeight": 2000}
+			if strings.Contains(p.Expression, "window.scrollBy") {
+				sawScrollBy.Store(true)
+				val["scrollY"] = 400
+			}
+			reply(conn, wmu, mockFrame{
+				ID:     msg.ID,
+				Result: map[string]any{"result": map[string]any{"type": "object", "value": val}},
+			})
+		case "Input.dispatchMouseEvent":
+			reply(conn, wmu, mockFrame{ID: msg.ID, Result: map[string]any{}})
+		}
+	})
+
+	res, err := h.ScrollInfo(context.Background(), 0, 400)
+	require.NoError(t, err)
+	assert.True(t, sawScrollBy.Load(), "expected scrollBy fallback when mouseWheel left scrollY unchanged")
+	assert.Equal(t, float64(400), res.ScrollY)
+}
+
+func TestActiveSessionPrefersVisibleTab(t *testing.T) {
+	h := startMockHarnessCDP(t, func(conn *websocket.Conn, wmu *sync.Mutex, msg mockFrame) {
+		switch msg.Method {
+		case "Target.getTargets":
+			reply(conn, wmu, mockFrame{
+				ID: msg.ID,
+				Result: map[string]any{
+					"targetInfos": []map[string]any{
+						{"targetId": "TAB_BG", "type": "page", "url": "https://background.test"},
+						{"targetId": "TAB_FG", "type": "page", "url": "https://foreground.test"},
+					},
+				},
+			})
+		case "Target.attachToTarget":
+			var p struct {
+				TargetID string `json:"targetId"`
+			}
+			_ = json.Unmarshal(msg.Params, &p)
+			reply(conn, wmu, mockFrame{ID: msg.ID, Result: map[string]any{"sessionId": "S-" + p.TargetID}})
+		case "Runtime.evaluate":
+			isVisible := msg.SessionID == "S-TAB_FG"
+			reply(conn, wmu, mockFrame{
+				ID:     msg.ID,
+				Result: map[string]any{"result": map[string]any{"type": "boolean", "value": isVisible}},
+			})
+		default:
+			reply(conn, wmu, mockFrame{ID: msg.ID, Result: map[string]any{}})
+		}
+	})
+
+	sess, tid, err := h.ActiveSession(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "TAB_FG", string(tid))
+	assert.Equal(t, "S-TAB_FG", sess.ID())
 }

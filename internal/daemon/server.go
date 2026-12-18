@@ -433,7 +433,8 @@ func (s *Server) dispatch(ctx context.Context, req Request) (any, *RPCError) {
 		if err := decodeParams(req.Params, &p); err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true}, wrapErr(h.Scroll(ctx, p.DeltaX, p.DeltaY))
+		res, callErr := h.ScrollInfo(ctx, p.DeltaX, p.DeltaY)
+		return res, wrapErr(callErr)
 	case "cdp.send":
 		var p CDPSendParams
 		if err := decodeParams(req.Params, &p); err != nil {

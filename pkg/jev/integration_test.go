@@ -52,7 +52,7 @@ func TestRealHeadlessChromeHarnessAndJevLoop(t *testing.T) {
 		_, _ = fmt.Fprint(w, `<!doctype html>
 <html>
 <head><title>Integration Form</title></head>
-<body>
+<body style="min-height: 3000px">
   <h1>Booking</h1>
   <label for="dest">Destination</label>
   <input id="dest" type="text" placeholder="Enter city" />
@@ -78,7 +78,12 @@ func TestRealHeadlessChromeHarnessAndJevLoop(t *testing.T) {
 	assert.Equal(t, "image/png", mimeType)
 	assert.NotEmpty(t, pngBytes)
 
-	require.NoError(t, h.Scroll(ctx, 0, 400))
+	scrollRes, err := h.ScrollInfo(ctx, 0, 400)
+	require.NoError(t, err)
+	assert.Greater(t, scrollRes.ScrollY, float64(0), "expected real headless Chrome to scroll down")
+	// Scroll back to top before snapshot/agent steps.
+	_, err = h.ScrollInfo(ctx, 0, -400)
+	require.NoError(t, err)
 
 	var step atomic.Int32
 	sysSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

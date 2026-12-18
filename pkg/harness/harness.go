@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	cdpc "github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/page"
+	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/cdproto/target"
 
 	"github.com/ivanvanderbyl/browser-harness/pkg/cdp"
@@ -55,13 +57,18 @@ func (h *Harness) ActiveSession(ctx context.Context) (*cdp.Session, target.ID, e
 		return nil, "", fmt.Errorf("list targets: %w", err)
 	}
 
-	chosen, ok := pickDefaultPageTarget(targetsRes.TargetInfos)
+	chosen, sess, ok, err := h.pickVisiblePageTarget(ctx, targetsRes.TargetInfos)
+	if err != nil {
+		return nil, "", err
+	}
 	if !ok {
 		return nil, "", errors.New("no open page targets found; open a tab or call NewTab")
 	}
-	sess, err = h.sessionForTarget(ctx, chosen.TargetID)
-	if err != nil {
-		return nil, "", err
+	if sess == nil {
+		sess, err = h.sessionForTarget(ctx, chosen.TargetID)
+		if err != nil {
+			return nil, "", err
+		}
 	}
 	h.mu.Lock()
 	if h.activeTargetID == "" {
@@ -155,7 +162,8 @@ func (h *Harness) forgetTarget(tid target.ID) {
 	}
 }
 
-func pickDefaultPageTarget(infos []*target.Info) (*target.Info, bool) {
+func (h *Harness) pickVisiblePageTarget(ctx context.Context, infos []*target.Info) (*target.Info, *cdp.Session, bool, error) {
+	var normalPages []*target.Info
 	var fallback *target.Info
 	for _, info := range infos {
 		if info == nil || info.Type != "page" {
@@ -164,14 +172,58 @@ func pickDefaultPageTarget(infos []*target.Info) (*target.Info, bool) {
 		if fallback == nil {
 			fallback = info
 		}
-		if !strings.HasPrefix(info.URL, "devtools://") &&
-			!strings.HasPrefix(info.URL, "chrome-extension://") &&
-			!strings.HasPrefix(info.URL, "chrome://") {
-			return info, true
+		if !isInternalURL(info.URL) {
+			normalPages = append(normalPages, info)
 		}
 	}
-	if fallback != nil {
-		return fallback, true
+	if len(normalPages) == 0 {
+		if fallback != nil {
+			return fallback, nil, true, nil
+		}
+		return nil, nil, false, nil
 	}
-	return nil, false
+	if len(normalPages) == 1 {
+		return normalPages[0], nil, true, nil
+	}
+
+	// Probe multiple normal pages to prefer the foreground visible tab the user is viewing.
+	for _, info := range normalPages {
+		probeCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		sess, err := h.client.AttachTarget(probeCtx, info.TargetID)
+		if err != nil {
+			cancel()
+			continue
+		}
+		returnByValue := true
+		res, evalErr := cdpc.Call(probeCtx, sess, runtime.Evaluate, runtime.EvaluateParams{
+			Expression:    `document.visibilityState === 'visible'`,
+			ReturnByValue: &returnByValue,
+		})
+		cancel()
+
+		visible := false
+		if evalErr == nil && res.ExceptionDetails == nil && res.Result != nil && len(res.Result.Value) > 0 {
+			_ = json.Unmarshal(res.Result.Value, &visible)
+		}
+		if visible {
+			h.mu.Lock()
+			if existing := h.sessions[info.TargetID]; existing != nil {
+				_ = h.client.DetachTarget(ctx, sess.ID())
+				sess = existing
+			} else {
+				h.sessions[info.TargetID] = sess
+			}
+			h.mu.Unlock()
+			return info, sess, true, nil
+		}
+		_ = h.client.DetachTarget(ctx, sess.ID())
+	}
+
+	return normalPages[0], nil, true, nil
+}
+
+func isInternalURL(u string) bool {
+	return strings.HasPrefix(u, "devtools://") ||
+		strings.HasPrefix(u, "chrome-extension://") ||
+		strings.HasPrefix(u, "chrome://")
 }

@@ -8,7 +8,9 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -143,7 +145,8 @@ func EnsureRunning(ctx context.Context, opts EnsureOptions) (*Client, error) {
 		return nil, fmt.Errorf("locate executable to start daemon: %w", err)
 	}
 
-	args := []string{"daemon", "start", "--foreground", "--socket", sock}
+	// Global flags MUST precede the subcommand in cmd/browser-harness/main.go.
+	args := []string{"--socket", sock}
 	if opts.Chrome.CDPURL != "" {
 		args = append(args, "--cdp-url", opts.Chrome.CDPURL)
 	}
@@ -162,13 +165,26 @@ func EnsureRunning(ctx context.Context, opts EnsureOptions) (*Client, error) {
 	if opts.Chrome.Headless {
 		args = append(args, "--headless")
 	}
+	args = append(args, "daemon", "start", "--foreground")
+
+	logPath := sock + ".log"
+	_ = os.MkdirAll(filepath.Dir(logPath), 0o700)
+	logFile, logErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 
 	cmd := exec.Command(exe, args...)
 	cmd.Stdin = nil
 	cmd.Stdout = nil
-	cmd.Stderr = nil
+	if logErr == nil {
+		cmd.Stderr = logFile
+	} else {
+		cmd.Stderr = nil
+	}
 	detachCmd(cmd)
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	if logFile != nil {
+		_ = logFile.Close()
+	}
+	if err != nil {
 		return nil, fmt.Errorf("spawn daemon: %w", err)
 	}
 	_ = cmd.Process.Release()
@@ -186,9 +202,23 @@ func EnsureRunning(ctx context.Context, opts EnsureOptions) (*Client, error) {
 				delay *= 2
 			}
 		case <-waitCtx.Done():
+			if tail := readLogTail(logPath, 512); tail != "" {
+				return nil, fmt.Errorf("timed out waiting for daemon at %s: %w (daemon log: %s)", sock, waitCtx.Err(), tail)
+			}
 			return nil, fmt.Errorf("timed out waiting for daemon at %s: %w", sock, waitCtx.Err())
 		}
 	}
+}
+
+func readLogTail(path string, maxBytes int) string {
+	b, err := os.ReadFile(path)
+	if err != nil || len(b) == 0 {
+		return ""
+	}
+	if len(b) > maxBytes {
+		b = b[len(b)-maxBytes:]
+	}
+	return strings.TrimSpace(string(b))
 }
 
 func probeHealthy(ctx context.Context, sock string) (*Client, error) {

@@ -523,13 +523,14 @@ func runScrollCmd(ctx context.Context, g globalOpts, args []string) error {
 	}
 	if g.direct {
 		return withDirectHarness(ctx, g, func(h *harness.Harness) error {
-			if err := h.Scroll(ctx, dx, dy); err != nil {
+			res, err := h.ScrollInfo(ctx, dx, dy)
+			if err != nil {
 				return err
 			}
-			return printJSON(map[string]any{"ok": true})
+			return printJSON(res)
 		})
 	}
-	var res map[string]any
+	var res harness.ScrollResult
 	if err := callDaemon(ctx, g, "input.scroll", daemon.ScrollParams{DeltaX: dx, DeltaY: dy}, &res); err != nil {
 		return err
 	}
@@ -750,29 +751,65 @@ func runJevCmd(ctx context.Context, g globalOpts, args []string) error {
 	return printJSON(res)
 }
 
+func withSlowHint(fn func() error) error {
+	done := make(chan struct{})
+	go func() {
+		t := time.NewTimer(1500 * time.Millisecond)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			fmt.Fprintln(os.Stderr, "Waiting for Chrome remote debugging connection (check Chrome for an Allow prompt if enabled via chrome://inspect/#remote-debugging)...")
+		case <-done:
+		}
+	}()
+	err := fn()
+	close(done)
+	return err
+}
+
 func withDirectHarness(ctx context.Context, g globalOpts, fn func(*harness.Harness) error) error {
-	ep, err := chrome.Discover(ctx, g.chromeConfig())
-	if err != nil {
+	var ep *chrome.Endpoint
+	var client *cdp.Client
+	if err := withSlowHint(func() error {
+		var err error
+		ep, err = chrome.Discover(ctx, g.chromeConfig())
+		if err != nil {
+			return err
+		}
+		client, err = cdp.Dial(ctx, ep.WebSocketURL)
+		if err != nil {
+			if ep.Close != nil {
+				_ = ep.Close()
+			}
+			return err
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	if ep.Close != nil {
 		defer ep.Close()
-	}
-	client, err := cdp.Dial(ctx, ep.WebSocketURL)
-	if err != nil {
-		return err
 	}
 	defer client.Close()
 	return fn(harness.New(client))
 }
 
 func callDaemon(ctx context.Context, g globalOpts, method string, params, dst any) error {
-	cli, err := daemon.EnsureRunning(ctx, g.ensureOpts())
-	if err != nil {
+	var cli *daemon.Client
+	if err := withSlowHint(func() error {
+		var err error
+		cli, err = daemon.EnsureRunning(ctx, g.ensureOpts())
+		if err != nil {
+			return err
+		}
+		return cli.Call(ctx, method, params, dst)
+	}); err != nil {
+		if cli != nil {
+			_ = cli.Close()
+		}
 		return err
 	}
-	defer cli.Close()
-	return cli.Call(ctx, method, params, dst)
+	return cli.Close()
 }
 
 func printJSON(v any) error {
