@@ -78,6 +78,8 @@ func TestRealHeadlessChromeHarnessAndJevLoop(t *testing.T) {
 	assert.Equal(t, "image/png", mimeType)
 	assert.NotEmpty(t, pngBytes)
 
+	require.NoError(t, h.Scroll(ctx, 0, 400))
+
 	var step atomic.Int32
 	sysSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req jev.SystemOneRequest

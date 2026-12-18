@@ -227,3 +227,50 @@ func TestWaitForNetworkIdleActiveSessionFiltering(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, idle)
 }
+
+func TestScrollAlwaysSendsBothDeltaXAndDeltaY(t *testing.T) {
+	var mu sync.Mutex
+	var rawParams []map[string]any
+
+	h := startMockHarnessCDP(t, func(conn *websocket.Conn, wmu *sync.Mutex, msg mockFrame) {
+		switch msg.Method {
+		case "Target.getTargets":
+			reply(conn, wmu, mockFrame{
+				ID:     msg.ID,
+				Result: map[string]any{"targetInfos": []map[string]any{{"targetId": "T1", "type": "page", "url": "https://example.com"}}},
+			})
+		case "Target.attachToTarget":
+			reply(conn, wmu, mockFrame{ID: msg.ID, Result: map[string]any{"sessionId": "S1"}})
+		case "Runtime.evaluate":
+			reply(conn, wmu, mockFrame{
+				ID:     msg.ID,
+				Result: map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"w": 800, "h": 600}}},
+			})
+		case "Input.dispatchMouseEvent":
+			var p map[string]any
+			_ = json.Unmarshal(msg.Params, &p)
+			mu.Lock()
+			rawParams = append(rawParams, p)
+			mu.Unlock()
+			reply(conn, wmu, mockFrame{ID: msg.ID, Result: map[string]any{}})
+		}
+	})
+
+	ctx := context.Background()
+	require.NoError(t, h.Scroll(ctx, 0, 400))
+	require.NoError(t, h.Scroll(ctx, 200, 0))
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, rawParams, 2)
+
+	for i, p := range rawParams {
+		assert.Equal(t, "mouseWheel", p["type"], "call %d", i)
+		assert.Contains(t, p, "deltaX", "call %d must include deltaX even when 0", i)
+		assert.Contains(t, p, "deltaY", "call %d must include deltaY even when 0", i)
+	}
+	assert.Equal(t, float64(0), rawParams[0]["deltaX"])
+	assert.Equal(t, float64(400), rawParams[0]["deltaY"])
+	assert.Equal(t, float64(200), rawParams[1]["deltaX"])
+	assert.Equal(t, float64(0), rawParams[1]["deltaY"])
+}

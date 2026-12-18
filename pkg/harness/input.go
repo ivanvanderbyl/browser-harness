@@ -264,6 +264,14 @@ func resolveKeySpec(k string) (keySpec, bool) {
 	return keySpec{key: k, text: k}, true
 }
 
+type mouseWheelParams struct {
+	Type   input.DispatchMouseEventType `json:"type"`
+	X      float64                      `json:"x"`
+	Y      float64                      `json:"y"`
+	DeltaX float64                      `json:"deltaX"`
+	DeltaY float64                      `json:"deltaY"`
+}
+
 // Scroll dispatches a mouseWheel event at the center of the viewport.
 func (h *Harness) Scroll(ctx context.Context, dx, dy float64) error {
 	sess, _, err := h.ActiveSession(ctx)
@@ -277,14 +285,14 @@ func (h *Harness) Scroll(ctx context.Context, dx, dy float64) error {
 	if err := h.EvalInto(ctx, `({w: window.innerWidth || 800, h: window.innerHeight || 600})`, &vp); err != nil {
 		vp.W, vp.H = 800, 600
 	}
-	_, err = cdpc.Call(ctx, sess, input.DispatchMouseEvent, input.DispatchMouseEventParams{
+	// Send explicit deltaX and deltaY without omitempty/omitzero: Chrome rejects mouseWheel if either key is omitted.
+	if err := sess.Call(ctx, input.CommandDispatchMouseEvent, mouseWheelParams{
 		Type:   input.DispatchMouseEventTypeMouseWheel,
 		X:      vp.W / 2,
 		Y:      vp.H / 2,
 		DeltaX: dx,
 		DeltaY: dy,
-	})
-	if err != nil {
+	}, nil); err != nil {
 		return fmt.Errorf("mouseWheel: %w", err)
 	}
 	return nil
