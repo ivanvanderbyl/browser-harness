@@ -116,40 +116,88 @@ func (h *Harness) Fill(ctx context.Context, selector, text string, clear bool) e
 	return h.Type(ctx, text)
 }
 
+const (
+	ModifierAlt   int64 = 1
+	ModifierCtrl  int64 = 2
+	ModifierMeta  int64 = 4
+	ModifierShift int64 = 8
+)
+
 type keySpec struct {
-	key  string
-	code string
-	vk   int64
-	text string
+	key   string
+	code  string
+	vk    int64
+	text  string
+	shift bool
 }
 
 var namedKeys = map[string]keySpec{
-	"enter":     {key: "Enter", code: "Enter", vk: 13, text: "\r"},
-	"return":    {key: "Enter", code: "Enter", vk: 13, text: "\r"},
-	"tab":       {key: "Tab", code: "Tab", vk: 9},
-	"escape":    {key: "Escape", code: "Escape", vk: 27},
-	"esc":       {key: "Escape", code: "Escape", vk: 27},
-	"backspace": {key: "Backspace", code: "Backspace", vk: 8},
-	"delete":    {key: "Delete", code: "Delete", vk: 46},
-	"space":     {key: " ", code: "Space", vk: 32, text: " "},
-	"arrowup":   {key: "ArrowUp", code: "ArrowUp", vk: 38},
-	"up":        {key: "ArrowUp", code: "ArrowUp", vk: 38},
-	"arrowdown": {key: "ArrowDown", code: "ArrowDown", vk: 40},
-	"down":      {key: "ArrowDown", code: "ArrowDown", vk: 40},
-	"arrowleft": {key: "ArrowLeft", code: "ArrowLeft", vk: 37},
-	"left":      {key: "ArrowLeft", code: "ArrowLeft", vk: 37},
-	"arrowright": {
-		key: "ArrowRight", code: "ArrowRight", vk: 39,
-	},
-	"right":    {key: "ArrowRight", code: "ArrowRight", vk: 39},
-	"home":     {key: "Home", code: "Home", vk: 36},
-	"end":      {key: "End", code: "End", vk: 35},
-	"pageup":   {key: "PageUp", code: "PageUp", vk: 33},
-	"pagedown": {key: "PageDown", code: "PageDown", vk: 34},
+	"enter":      {key: "Enter", code: "Enter", vk: 13, text: "\r"},
+	"return":     {key: "Enter", code: "Enter", vk: 13, text: "\r"},
+	"tab":        {key: "Tab", code: "Tab", vk: 9},
+	"escape":     {key: "Escape", code: "Escape", vk: 27},
+	"esc":        {key: "Escape", code: "Escape", vk: 27},
+	"backspace":  {key: "Backspace", code: "Backspace", vk: 8},
+	"delete":     {key: "Delete", code: "Delete", vk: 46},
+	"space":      {key: " ", code: "Space", vk: 32, text: " "},
+	" ":          {key: " ", code: "Space", vk: 32, text: " "},
+	"arrowup":    {key: "ArrowUp", code: "ArrowUp", vk: 38},
+	"up":         {key: "ArrowUp", code: "ArrowUp", vk: 38},
+	"arrowdown":  {key: "ArrowDown", code: "ArrowDown", vk: 40},
+	"down":       {key: "ArrowDown", code: "ArrowDown", vk: 40},
+	"arrowleft":  {key: "ArrowLeft", code: "ArrowLeft", vk: 37},
+	"left":       {key: "ArrowLeft", code: "ArrowLeft", vk: 37},
+	"arrowright": {key: "ArrowRight", code: "ArrowRight", vk: 39},
+	"right":      {key: "ArrowRight", code: "ArrowRight", vk: 39},
+	"home":       {key: "Home", code: "Home", vk: 36},
+	"end":        {key: "End", code: "End", vk: 35},
+	"pageup":     {key: "PageUp", code: "PageUp", vk: 33},
+	"pagedown":   {key: "PageDown", code: "PageDown", vk: 34},
 }
 
-// PressKey dispatches keyDown and keyUp events for a named key (Enter, Tab, Escape, ArrowDown, ...) or single character.
+var usSymbolKeys = map[rune]keySpec{
+	'-':  {key: "-", code: "Minus", vk: 189, text: "-"},
+	'_':  {key: "_", code: "Minus", vk: 189, text: "_", shift: true},
+	'=':  {key: "=", code: "Equal", vk: 187, text: "="},
+	'+':  {key: "+", code: "Equal", vk: 187, text: "+", shift: true},
+	'[':  {key: "[", code: "BracketLeft", vk: 219, text: "["},
+	'{':  {key: "{", code: "BracketLeft", vk: 219, text: "{", shift: true},
+	']':  {key: "]", code: "BracketRight", vk: 221, text: "]"},
+	'}':  {key: "}", code: "BracketRight", vk: 221, text: "}", shift: true},
+	'\\': {key: "\\", code: "Backslash", vk: 220, text: "\\"},
+	'|':  {key: "|", code: "Backslash", vk: 220, text: "|", shift: true},
+	';':  {key: ";", code: "Semicolon", vk: 186, text: ";"},
+	':':  {key: ":", code: "Semicolon", vk: 186, text: ":", shift: true},
+	'\'': {key: "'", code: "Quote", vk: 222, text: "'"},
+	'"':  {key: "\"", code: "Quote", vk: 222, text: "\"", shift: true},
+	',':  {key: ",", code: "Comma", vk: 188, text: ","},
+	'<':  {key: "<", code: "Comma", vk: 188, text: "<", shift: true},
+	'.':  {key: ".", code: "Period", vk: 190, text: "."},
+	'>':  {key: ">", code: "Period", vk: 190, text: ">", shift: true},
+	'/':  {key: "/", code: "Slash", vk: 191, text: "/"},
+	'?':  {key: "?", code: "Slash", vk: 191, text: "?", shift: true},
+	'`':  {key: "`", code: "Backquote", vk: 192, text: "`"},
+	'~':  {key: "~", code: "Backquote", vk: 192, text: "~", shift: true},
+	'!':  {key: "!", code: "Digit1", vk: 49, text: "!", shift: true},
+	'@':  {key: "@", code: "Digit2", vk: 50, text: "@", shift: true},
+	'#':  {key: "#", code: "Digit3", vk: 51, text: "#", shift: true},
+	'$':  {key: "$", code: "Digit4", vk: 52, text: "$", shift: true},
+	'%':  {key: "%", code: "Digit5", vk: 53, text: "%", shift: true},
+	'^':  {key: "^", code: "Digit6", vk: 54, text: "^", shift: true},
+	'&':  {key: "&", code: "Digit7", vk: 55, text: "&", shift: true},
+	'*':  {key: "*", code: "Digit8", vk: 56, text: "*", shift: true},
+	'(':  {key: "(", code: "Digit9", vk: 57, text: "(", shift: true},
+	')':  {key: ")", code: "Digit0", vk: 48, text: ")", shift: true},
+}
+
+// PressKey dispatches keyDown and keyUp events for a named key or single character.
 func (h *Harness) PressKey(ctx context.Context, key string) error {
+	return h.PressKeyWithModifiers(ctx, key, 0)
+}
+
+// PressKeyWithModifiers dispatches keyDown and keyUp events with an explicit modifier bitmask
+// (Alt=1, Ctrl=2, Meta=4, Shift=8).
+func (h *Harness) PressKeyWithModifiers(ctx context.Context, key string, modifiers int64) error {
 	sess, _, err := h.ActiveSession(ctx)
 	if err != nil {
 		return err
@@ -159,8 +207,15 @@ func (h *Harness) PressKey(ctx context.Context, key string) error {
 		return fmt.Errorf("unsupported key %q", key)
 	}
 
+	effModifiers := modifiers
+	// Only add Shift implicitly for shifted characters when no shortcut modifiers are already active.
+	if spec.shift && modifiers == 0 {
+		effModifiers |= ModifierShift
+	}
+
 	down := input.DispatchKeyEventParams{
 		Type:                  input.DispatchKeyEventTypeKeyDown,
+		Modifiers:             effModifiers,
 		Key:                   spec.key,
 		Code:                  spec.code,
 		WindowsVirtualKeyCode: spec.vk,
@@ -173,6 +228,7 @@ func (h *Harness) PressKey(ctx context.Context, key string) error {
 	}
 	up := input.DispatchKeyEventParams{
 		Type:                  input.DispatchKeyEventTypeKeyUp,
+		Modifiers:             effModifiers,
 		Key:                   spec.key,
 		Code:                  spec.code,
 		WindowsVirtualKeyCode: spec.vk,
@@ -188,15 +244,24 @@ func resolveKeySpec(k string) (keySpec, bool) {
 	if spec, ok := namedKeys[strings.ToLower(strings.TrimSpace(k))]; ok {
 		return spec, true
 	}
-	if utf8.RuneCountInString(k) == 1 {
-		r, _ := utf8.DecodeRuneInString(k)
-		return keySpec{
-			key:  k,
-			vk:   int64(r),
-			text: k,
-		}, true
+	if utf8.RuneCountInString(k) != 1 {
+		return keySpec{}, false
 	}
-	return keySpec{}, false
+	r, _ := utf8.DecodeRuneInString(k)
+	switch {
+	case r >= 'a' && r <= 'z':
+		upper := r - 'a' + 'A'
+		return keySpec{key: k, code: "Key" + string(upper), vk: int64(upper), text: k}, true
+	case r >= 'A' && r <= 'Z':
+		return keySpec{key: k, code: "Key" + k, vk: int64(r), text: k, shift: true}, true
+	case r >= '0' && r <= '9':
+		return keySpec{key: k, code: "Digit" + k, vk: int64(r), text: k}, true
+	}
+	if spec, ok := usSymbolKeys[r]; ok {
+		return spec, true
+	}
+	// Non-US characters: do not claim a physical US keyboard code or virtual key code.
+	return keySpec{key: k, text: k}, true
 }
 
 // Scroll dispatches a mouseWheel event at the center of the viewport.

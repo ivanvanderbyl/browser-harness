@@ -1,4 +1,4 @@
-package chrome
+package chrome_test
 
 import (
 	"context"
@@ -9,8 +9,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/ivanvanderbyl/browser-harness/internal/chrome"
 )
 
 func TestParseDevToolsActivePort(t *testing.T) {
@@ -52,73 +56,53 @@ func TestParseDevToolsActivePort(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			port, wsPath, err := ParseDevToolsActivePort([]byte(tc.data))
+			port, wsPath, err := chrome.ParseDevToolsActivePort([]byte(tc.data))
 			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("expected error, got port=%d wsPath=%q", port, wsPath)
-				}
+				require.Error(t, err)
 				return
 			}
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if port != tc.port || wsPath != tc.wsPath {
-				t.Fatalf("got (%d, %q), want (%d, %q)", port, wsPath, tc.port, tc.wsPath)
-			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.port, port)
+			assert.Equal(t, tc.wsPath, wsPath)
 		})
 	}
 }
 
 func TestDiscoverDevToolsActivePortRejectsStaleAndAcceptsLive(t *testing.T) {
-	// Closed port -> stale
 	lnClosed, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	closedPort := lnClosed.Addr().(*net.TCPAddr).Port
 	_ = lnClosed.Close()
 
 	staleDir := t.TempDir()
-	if err := os.WriteFile(
+	require.NoError(t, os.WriteFile(
 		filepath.Join(staleDir, "DevToolsActivePort"),
 		fmt.Appendf(nil, "%d\n/devtools/browser/stale\n", closedPort),
 		0o600,
-	); err != nil {
-		t.Fatal(err)
-	}
+	))
 
-	if _, err := probeDevToolsActivePort(filepath.Join(staleDir, "DevToolsActivePort")); err == nil {
-		t.Fatalf("expected stale DevToolsActivePort to fail")
-	}
-
-	// Live port -> accepted
+	// Must not return stale port when explicit ProfileDir only has closed port (if no other live browser exists, should either skip stale or pick a real live one).
 	lnLive, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer lnLive.Close()
 	livePort := lnLive.Addr().(*net.TCPAddr).Port
 
 	liveDir := t.TempDir()
-	if err := os.WriteFile(
+	require.NoError(t, os.WriteFile(
 		filepath.Join(liveDir, "DevToolsActivePort"),
 		fmt.Appendf(nil, "%d\n/devtools/browser/live-id\n", livePort),
 		0o600,
-	); err != nil {
-		t.Fatal(err)
-	}
+	))
 
-	ep, err := Discover(context.Background(), Config{ProfileDir: liveDir})
-	if err != nil {
-		t.Fatalf("Discover failed: %v", err)
-	}
-	want := fmt.Sprintf("ws://127.0.0.1:%d/devtools/browser/live-id", livePort)
-	if ep.WebSocketURL != want {
-		t.Fatalf("got %q, want %q", ep.WebSocketURL, want)
-	}
-	if ep.Source != "DevToolsActivePort" {
-		t.Fatalf("got source %q, want DevToolsActivePort", ep.Source)
-	}
+	ep, err := chrome.Discover(context.Background(), chrome.Config{ProfileDir: liveDir})
+	require.NoError(t, err)
+	assert.Equal(t, fmt.Sprintf("ws://127.0.0.1:%d/devtools/browser/live-id", livePort), ep.WebSocketURL)
+	assert.Equal(t, "DevToolsActivePort", ep.Source)
+
+	// Doctor marks stale candidate as "stale".
+	report := chrome.Doctor(context.Background(), chrome.Config{ProfileDir: staleDir})
+	require.NotEmpty(t, report.Candidates)
+	assert.Equal(t, "stale", report.Candidates[0].Status)
 }
 
 func TestDiscoverPrecedenceFlagAndEnv(t *testing.T) {
@@ -135,30 +119,30 @@ func TestDiscoverPrecedenceFlagAndEnv(t *testing.T) {
 
 	t.Setenv("BROWSER_HARNESS_CDP_URL", "ws://127.0.0.1:1111/from-env")
 
-	// Explicit flag wins over env.
-	ep, err := Discover(context.Background(), Config{CDPURL: "ws://127.0.0.1:2222/from-flag"})
-	if err != nil {
-		t.Fatalf("Discover flag failed: %v", err)
-	}
-	if ep.WebSocketURL != "ws://127.0.0.1:2222/from-flag" || ep.Source != "flag:--cdp-url" {
-		t.Fatalf("unexpected endpoint: %+v", ep)
-	}
+	ep, err := chrome.Discover(context.Background(), chrome.Config{CDPURL: "ws://127.0.0.1:2222/from-flag"})
+	require.NoError(t, err)
+	assert.Equal(t, "ws://127.0.0.1:2222/from-flag", ep.WebSocketURL)
+	assert.Equal(t, "flag:--cdp-url", ep.Source)
 
-	// Env wins when flag empty.
-	ep, err = Discover(context.Background(), Config{})
-	if err != nil {
-		t.Fatalf("Discover env failed: %v", err)
-	}
-	if ep.WebSocketURL != "ws://127.0.0.1:1111/from-env" || ep.Source != "env:BROWSER_HARNESS_CDP_URL" {
-		t.Fatalf("unexpected endpoint: %+v", ep)
-	}
+	ep, err = chrome.Discover(context.Background(), chrome.Config{})
+	require.NoError(t, err)
+	assert.Equal(t, "ws://127.0.0.1:1111/from-env", ep.WebSocketURL)
+	assert.Equal(t, "env:BROWSER_HARNESS_CDP_URL", ep.Source)
 
-	// HTTP resolution via --cdp-url.
-	ep, err = Discover(context.Background(), Config{CDPURL: srv.URL})
-	if err != nil {
-		t.Fatalf("Discover http failed: %v", err)
-	}
-	if !strings.HasSuffix(ep.WebSocketURL, "/from-http") {
-		t.Fatalf("unexpected ws url: %s", ep.WebSocketURL)
-	}
+	ep, err = chrome.Discover(context.Background(), chrome.Config{CDPURL: srv.URL})
+	require.NoError(t, err)
+	assert.Contains(t, ep.WebSocketURL, "/from-http")
+}
+
+func TestUnreachableCDPURLErrorOmitsToken(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	_, err = chrome.Discover(context.Background(), chrome.Config{
+		CDPURL: fmt.Sprintf("http://127.0.0.1:%d?token=topsecret-auth-token", port),
+	})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "topsecret-auth-token")
 }

@@ -72,6 +72,89 @@ type DecisionClient interface {
 	Decide(ctx context.Context, req SystemOneRequest) (*SystemOneResponse, error)
 }
 
+// DecisionClientConfig configures NewDecisionClient provider routing.
+type DecisionClientConfig struct {
+	Provider   string // "", "auto", "vercel", "typesafe", "openrouter"
+	APIKey     string
+	BaseURL    string
+	Model      string
+	HTTPClient *http.Client
+}
+
+// NewDecisionClient constructs either a Vercel AI Gateway client or a TypeSafe System One client.
+func NewDecisionClient(cfg DecisionClientConfig) (DecisionClient, error) {
+	provider := strings.ToLower(strings.TrimSpace(cfg.Provider))
+	switch provider {
+	case "vercel":
+		return NewVercelDecisionsClient(VercelConfig{
+			APIKey:     cfg.APIKey,
+			BaseURL:    cfg.BaseURL,
+			Model:      cfg.Model,
+			HTTPClient: cfg.HTTPClient,
+		})
+	case "typesafe", "openrouter":
+		return NewSystemOneClient(SystemOneConfig{
+			APIKey:     cfg.APIKey,
+			BaseURL:    cfg.BaseURL,
+			Model:      cfg.Model,
+			HTTPClient: cfg.HTTPClient,
+		})
+	case "", "auto":
+		baseURL := strings.TrimSpace(cfg.BaseURL)
+		if strings.Contains(baseURL, "ai-gateway.vercel.sh") {
+			return NewVercelDecisionsClient(VercelConfig{
+				APIKey:     cfg.APIKey,
+				BaseURL:    cfg.BaseURL,
+				Model:      cfg.Model,
+				HTTPClient: cfg.HTTPClient,
+			})
+		}
+		if baseURL != "" && (strings.Contains(baseURL, "typesafe.ai") || strings.Contains(baseURL, "openrouter.ai")) {
+			return NewSystemOneClient(SystemOneConfig{
+				APIKey:     cfg.APIKey,
+				BaseURL:    cfg.BaseURL,
+				Model:      cfg.Model,
+				HTTPClient: cfg.HTTPClient,
+			})
+		}
+		if strings.TrimSpace(os.Getenv("TYPESAFE_API_KEY")) != "" {
+			return NewSystemOneClient(SystemOneConfig{
+				APIKey:     cfg.APIKey,
+				BaseURL:    cfg.BaseURL,
+				Model:      cfg.Model,
+				HTTPClient: cfg.HTTPClient,
+			})
+		}
+		if strings.TrimSpace(os.Getenv("AI_GATEWAY_API_KEY")) != "" || strings.TrimSpace(os.Getenv("VERCEL_API_KEY")) != "" {
+			return NewVercelDecisionsClient(VercelConfig{
+				APIKey:     cfg.APIKey,
+				BaseURL:    cfg.BaseURL,
+				Model:      cfg.Model,
+				HTTPClient: cfg.HTTPClient,
+			})
+		}
+		if strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")) != "" {
+			return NewSystemOneClient(SystemOneConfig{
+				APIKey:     cfg.APIKey,
+				BaseURL:    cfg.BaseURL,
+				Model:      cfg.Model,
+				HTTPClient: cfg.HTTPClient,
+			})
+		}
+		if strings.TrimSpace(cfg.APIKey) != "" {
+			return NewSystemOneClient(SystemOneConfig{
+				APIKey:     cfg.APIKey,
+				BaseURL:    cfg.BaseURL,
+				Model:      cfg.Model,
+				HTTPClient: cfg.HTTPClient,
+			})
+		}
+		return nil, errors.New("set AI_GATEWAY_API_KEY (or VERCEL_API_KEY) for Vercel AI Gateway or TYPESAFE_API_KEY for TypeSafe System One")
+	default:
+		return nil, fmt.Errorf("unsupported decision provider %q (expected auto, vercel, typesafe, or openrouter)", cfg.Provider)
+	}
+}
+
 // SystemOneConfig configures SystemOneClient.
 type SystemOneConfig struct {
 	APIKey     string
@@ -90,27 +173,19 @@ type SystemOneClient struct {
 
 // NewSystemOneClient constructs a SystemOneClient, falling back to TYPESAFE_* / OPENROUTER_API_KEY env vars.
 func NewSystemOneClient(cfg SystemOneConfig) (*SystemOneClient, error) {
-	endpoint := strings.TrimSpace(cfg.BaseURL)
-	if endpoint == "" {
-		endpoint = strings.TrimSpace(os.Getenv("TYPESAFE_BASE_URL"))
-	}
-	if endpoint == "" {
-		endpoint = strings.TrimSpace(os.Getenv("TYPESAFE_API_URL"))
-	}
-	if endpoint == "" {
-		endpoint = DefaultSystemOneURL
-	}
-	// Accept either a base host (https://api.typesafe.ai) or full endpoint path.
+	endpoint := firstNonEmpty(
+		cfg.BaseURL,
+		os.Getenv("TYPESAFE_BASE_URL"),
+		os.Getenv("TYPESAFE_API_URL"),
+		DefaultSystemOneURL,
+	)
 	if !strings.HasSuffix(endpoint, "/systemone") && !strings.HasSuffix(endpoint, "/decisions") {
 		endpoint = strings.TrimRight(endpoint, "/") + "/v1/systemone"
 	}
 
 	isOpenRouter := strings.Contains(endpoint, "openrouter.ai")
 
-	apiKey := strings.TrimSpace(cfg.APIKey)
-	if apiKey == "" {
-		apiKey = strings.TrimSpace(os.Getenv("TYPESAFE_API_KEY"))
-	}
+	apiKey := firstNonEmpty(cfg.APIKey, os.Getenv("TYPESAFE_API_KEY"))
 	if apiKey == "" && isOpenRouter {
 		apiKey = strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY"))
 	}
@@ -118,10 +193,7 @@ func NewSystemOneClient(cfg SystemOneConfig) (*SystemOneClient, error) {
 		return nil, errors.New("TYPESAFE_API_KEY is required for System One decisions")
 	}
 
-	model := strings.TrimSpace(cfg.Model)
-	if model == "" {
-		model = strings.TrimSpace(os.Getenv("TYPESAFE_MODEL"))
-	}
+	model := firstNonEmpty(cfg.Model, os.Getenv("TYPESAFE_MODEL"))
 	if model == "" {
 		if isOpenRouter {
 			model = DefaultOpenRouterModel
@@ -132,16 +204,7 @@ func NewSystemOneClient(cfg SystemOneConfig) (*SystemOneClient, error) {
 
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		transport := &http.Transport{
-			ForceAttemptHTTP2:   true,
-			MaxIdleConns:        32,
-			MaxIdleConnsPerHost: 16,
-			IdleConnTimeout:     90 * time.Second,
-		}
-		httpClient = &http.Client{
-			Timeout:   20 * time.Second,
-			Transport: transport,
-		}
+		httpClient = defaultKeepAliveHTTPClient()
 	}
 
 	return &SystemOneClient{
@@ -162,36 +225,66 @@ func (c *SystemOneClient) Decide(ctx context.Context, req SystemOneRequest) (*Sy
 	if req.Model == "" {
 		req.Model = c.model
 	}
-	body, err := json.Marshal(req)
-	if err != nil {
-		return nil, fmt.Errorf("marshal systemone request: %w", err)
-	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
-	if err != nil {
+	var out SystemOneResponse
+	if err := postJSONWithRetry(ctx, c.httpClient, c.endpoint, c.apiKey, req, &out); err != nil {
 		return nil, err
 	}
-	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "application/json")
-
-	resp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("systemone request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, fmt.Errorf("read systemone response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("systemone %s returned HTTP %d: %s", c.endpoint, resp.StatusCode, strings.TrimSpace(string(respBytes)))
-	}
-
-	var out SystemOneResponse
-	if err := json.Unmarshal(respBytes, &out); err != nil {
-		return nil, fmt.Errorf("decode systemone response: %w", err)
-	}
 	return &out, nil
+}
+
+func postJSONWithRetry(ctx context.Context, httpClient *http.Client, endpoint, apiKey string, reqBody, dst any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	body, err := json.Marshal(reqBody)
+	if err != nil {
+		return fmt.Errorf("marshal request: %w", err)
+	}
+
+	var lastErr error
+	for attempt := range 3 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Accept", "application/json")
+
+		resp, err := httpClient.Do(httpReq)
+		if err != nil {
+			return fmt.Errorf("decision request to %s failed: %w", endpoint, err)
+		}
+		respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return fmt.Errorf("read decision response: %w", readErr)
+		}
+
+		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == 529) && attempt < 2 {
+			lastErr = fmt.Errorf("model provider %s returned HTTP %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(respBytes)))
+			backoff := time.Duration(500*(1<<attempt)) * time.Millisecond
+			select {
+			case <-time.After(backoff):
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("model provider %s returned HTTP %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(respBytes)))
+		}
+		if err := json.Unmarshal(respBytes, dst); err != nil {
+			return fmt.Errorf("decode decision response from %s: %w", endpoint, err)
+		}
+		return nil
+	}
+	if lastErr != nil {
+		return lastErr
+	}
+	return errors.New("model provider unavailable")
 }

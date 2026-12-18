@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ivanvanderbyl/browser-harness/pkg/cdp"
 	"github.com/ivanvanderbyl/browser-harness/pkg/harness"
@@ -84,11 +86,26 @@ func startMockCDP(t *testing.T, evalHandler func(expr string) any) *harness.Harn
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
 	client, err := cdp.Dial(context.Background(), wsURL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close() })
 	return harness.New(client)
+}
+
+func makeChoiceAnswer(criteria map[string]string, selected string) map[string]any {
+	probs := make(map[string]float64, len(criteria))
+	for k := range criteria {
+		if k == selected {
+			probs[k] = 1.0
+		} else {
+			probs[k] = 0.0
+		}
+	}
+	return map[string]any{
+		"type":          "choice",
+		"choice":        selected,
+		"confidence":    0.99,
+		"probabilities": probs,
+	}
 }
 
 func TestAgentHappyPathTextGenOnlyOnTypeText(t *testing.T) {
@@ -107,13 +124,24 @@ func TestAgentHappyPathTextGenOnlyOnTypeText(t *testing.T) {
 				url = "https://flights.test/results"
 			}
 			return map[string]any{
-				"url":            url,
-				"title":          "Flights",
-				"viewportWidth":  1280,
-				"viewportHeight": 800,
+				"url":             url,
+				"title":           "Flights",
+				"viewportWidth":   1280,
+				"viewportHeight":  800,
+				"visibleText":     "Flights",
+				"pageTextSnippet": "Flights",
+				"scopeTexts":      map[string]string{"s_1": "Flights"},
 				"controls": []map[string]any{
-					{"index": 0, "id": "j_1_0", "tag": "input", "type": "text", "label": "Destination", "value": typedValue, "x": 150, "y": 250, "width": 200, "height": 32},
-					{"index": 1, "id": "j_1_1", "tag": "button", "label": "Search", "x": 380, "y": 250, "width": 80, "height": 32},
+					{
+						"index": 1, "nodeId": 10, "id": "n_10", "tag": "input", "type": "text", "role": "textbox",
+						"label": "Destination", "value": typedValue, "operations": []string{"TYPE_TEXT", "CLICK"},
+						"scopeKey": "s_1", "x": 150, "y": 250, "width": 200, "height": 32,
+					},
+					{
+						"index": 2, "nodeId": 20, "id": "n_20", "tag": "button", "role": "button",
+						"label": "Search", "operations": []string{"CLICK"},
+						"scopeKey": "s_1", "x": 380, "y": 250, "width": 80, "height": 32,
+					},
 				},
 			}
 		default:
@@ -121,28 +149,24 @@ func TestAgentHappyPathTextGenOnlyOnTypeText(t *testing.T) {
 		}
 	})
 
-	// Intercept Input.insertText / Click by checking step count on SystemOne mock.
 	var sysStep atomic.Int32
 	sysSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req jev.SystemOneRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+
 		n := sysStep.Add(1)
-		var answers map[string]any
+		answers := make(map[string]any)
 		switch n {
 		case 1:
-			answers = map[string]any{
-				"operation": map[string]any{"type": "choice", "choice": "TYPE_TEXT", "confidence": 0.99},
-				"target":    map[string]any{"type": "choice", "choice": "0", "confidence": 0.98},
-			}
+			answers["operation"] = makeChoiceAnswer(req.Questions["operation"].Criteria, "TYPE_TEXT")
+			answers["type_text_target"] = makeChoiceAnswer(req.Questions["type_text_target"].Criteria, "1")
 			typedValue = "London"
 		case 2:
-			answers = map[string]any{
-				"operation": map[string]any{"type": "choice", "choice": "CLICK", "confidence": 0.97},
-				"target":    map[string]any{"type": "choice", "choice": "1", "confidence": 0.96},
-			}
+			answers["operation"] = makeChoiceAnswer(req.Questions["operation"].Criteria, "CLICK")
+			answers["click_target"] = makeChoiceAnswer(req.Questions["click_target"].Criteria, "2")
 			clicked.Store(true)
 		default:
-			answers = map[string]any{
-				"operation": map[string]any{"type": "choice", "choice": "DONE", "confidence": 0.99},
-			}
+			answers["operation"] = makeChoiceAnswer(req.Questions["operation"].Criteria, "DONE")
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"model":   "jev-latest",
@@ -162,46 +186,24 @@ func TestAgentHappyPathTextGenOnlyOnTypeText(t *testing.T) {
 	}))
 	defer textSrv.Close()
 
-	sysClient, err := jev.NewSystemOneClient(jev.SystemOneConfig{
-		APIKey:  "test-key",
-		BaseURL: sysSrv.URL,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	textGen, err := jev.NewOpenAITextGenerator(jev.OpenAITextConfig{
-		APIKey:  "test-openai",
-		BaseURL: textSrv.URL,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	sysClient, err := jev.NewSystemOneClient(jev.SystemOneConfig{APIKey: "test-key", BaseURL: sysSrv.URL})
+	require.NoError(t, err)
+	textGen, err := jev.NewOpenAITextGenerator(jev.OpenAITextConfig{APIKey: "test-openai", BaseURL: textSrv.URL})
+	require.NoError(t, err)
 
 	var emitted []jev.StepEvent
 	agent := jev.NewAgent(h, sysClient, textGen, jev.AgentConfig{
 		MaxSteps:    10,
 		SettleDelay: time.Millisecond,
-		OnStep: func(ev jev.StepEvent) {
-			emitted = append(emitted, ev)
-		},
+		OnStep:      func(ev jev.StepEvent) { emitted = append(emitted, ev) },
 	})
 
 	res, err := agent.Run(context.Background(), "Search flights to London", "")
-	if err != nil {
-		t.Fatalf("Agent.Run failed: %v", err)
-	}
-	if res.Status != "done" {
-		t.Fatalf("expected status done, got %q (%s)", res.Status, res.Reason)
-	}
-	if textCalls.Load() != 1 {
-		t.Fatalf("expected TextGenerator called exactly 1 time (TYPE_TEXT only), got %d", textCalls.Load())
-	}
-	if len(emitted) != 3 {
-		t.Fatalf("expected 3 OnStep events, got %d", len(emitted))
-	}
-	if emitted[0].TypedText != "London" {
-		t.Fatalf("expected step 1 TypedText=London, got %q", emitted[0].TypedText)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "done", res.Status)
+	assert.Equal(t, int32(1), textCalls.Load(), "TextGenerator should be called only for TYPE_TEXT")
+	require.Len(t, emitted, 3)
+	assert.Equal(t, "London", emitted[0].TypedText)
 }
 
 func TestAgentStaleRetryAndLoopDetection(t *testing.T) {
@@ -211,7 +213,7 @@ func TestAgentStaleRetryAndLoopDetection(t *testing.T) {
 		switch {
 		case strings.Contains(expr, "findByJevId") && strings.Contains(expr, "occluded"):
 			if freshChecks.Add(1) == 1 {
-				return map[string]any{"found": false} // First click sees stale DOM
+				return map[string]any{"found": false}
 			}
 			return map[string]any{"found": true, "occluded": false, "x": 100.0, "y": 100.0}
 		case strings.Contains(expr, "controls: controls"):
@@ -220,9 +222,15 @@ func TestAgentStaleRetryAndLoopDetection(t *testing.T) {
 				"title":           "Static",
 				"viewportWidth":   1280,
 				"viewportHeight":  720,
+				"visibleText":     "Same page",
 				"pageTextSnippet": "Same page",
+				"scopeTexts":      map[string]string{"s_1": "Same page"},
 				"controls": []map[string]any{
-					{"index": 0, "id": "j_1_0", "tag": "button", "label": "Next", "x": 100, "y": 100, "width": 50, "height": 24},
+					{
+						"index": 1, "nodeId": 10, "id": "n_10", "tag": "button", "role": "button",
+						"label": "Next", "operations": []string{"CLICK"},
+						"scopeKey": "s_1", "x": 100, "y": 100, "width": 50, "height": 24,
+					},
 				},
 			}
 		default:
@@ -230,19 +238,21 @@ func TestAgentStaleRetryAndLoopDetection(t *testing.T) {
 		}
 	})
 
-	// System One always says CLICK 0.
 	sysSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req jev.SystemOneRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"model": "jev-latest",
 			"answers": map[string]any{
-				"operation": map[string]any{"type": "choice", "choice": "CLICK", "confidence": 0.9},
-				"target":    map[string]any{"type": "choice", "choice": "0", "confidence": 0.9},
+				"operation":    makeChoiceAnswer(req.Questions["operation"].Criteria, "CLICK"),
+				"click_target": makeChoiceAnswer(req.Questions["click_target"].Criteria, "1"),
 			},
 		})
 	}))
 	defer sysSrv.Close()
 
-	sysClient, _ := jev.NewSystemOneClient(jev.SystemOneConfig{APIKey: "k", BaseURL: sysSrv.URL})
+	sysClient, err := jev.NewSystemOneClient(jev.SystemOneConfig{APIKey: "k", BaseURL: sysSrv.URL})
+	require.NoError(t, err)
 	agent := jev.NewAgent(h, sysClient, nil, jev.AgentConfig{
 		MaxSteps:         10,
 		MaxStaleRetries:  2,
@@ -251,13 +261,9 @@ func TestAgentStaleRetryAndLoopDetection(t *testing.T) {
 	})
 
 	res, err := agent.Run(context.Background(), "Click next", "")
-	if err != nil {
-		t.Fatalf("Run failed: %v", err)
-	}
-	if res.Status != "blocked" || !strings.Contains(res.Reason, "stuck repeating") {
-		t.Fatalf("expected loop-detection blocked, got status=%q reason=%q", res.Status, res.Reason)
-	}
-	if len(res.Steps) < 2 || !res.Steps[0].StaleRetry {
-		t.Fatalf("expected step 1 to record StaleRetry=true, got %+v", res.Steps)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "blocked", res.Status)
+	assert.Contains(t, res.Reason, "stuck repeating")
+	require.GreaterOrEqual(t, len(res.Steps), 2)
+	assert.True(t, res.Steps[0].StaleRetry)
 }

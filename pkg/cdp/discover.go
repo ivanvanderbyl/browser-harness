@@ -3,6 +3,7 @@ package cdp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -105,9 +106,29 @@ func ResolveWebSocketURL(ctx context.Context, endpoint string) (string, error) {
 		return "", err
 	}
 	if info.WebSocketDebuggerURL == "" {
-		return "", fmt.Errorf("chrome /json/version at %s omitted webSocketDebuggerUrl", endpoint)
+		return "", fmt.Errorf("chrome /json/version at %s omitted webSocketDebuggerUrl", SanitizeURL(endpoint))
 	}
 	return info.WebSocketDebuggerURL, nil
+}
+
+// SanitizeURL strips userinfo, query parameters (such as auth tokens), and sensitive path suffixes
+// for safe logging and error reporting.
+func SanitizeURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" {
+		if idx := strings.IndexAny(raw, "?#"); idx != -1 {
+			return raw[:idx]
+		}
+		return raw
+	}
+	if parsed.Host == "" {
+		return parsed.Scheme + "://"
+	}
+	return parsed.Scheme + "://" + parsed.Host
 }
 
 func joinHTTPPath(baseURL, pathAndQuery string) (string, error) {
@@ -117,11 +138,21 @@ func joinHTTPPath(baseURL, pathAndQuery string) (string, error) {
 	}
 	parsed, err := url.Parse(baseURL)
 	if err != nil {
-		return "", fmt.Errorf("invalid base URL %q: %w", baseURL, err)
+		return "", fmt.Errorf("invalid base URL: %w", err)
 	}
-	parsed.Path = ""
-	parsed.RawQuery = ""
-	return strings.TrimRight(parsed.String(), "/") + pathAndQuery, nil
+	parsed.Path = strings.TrimRight(parsed.Path, "/")
+	if strings.Contains(pathAndQuery, "?") {
+		parts := strings.SplitN(pathAndQuery, "?", 2)
+		parsed.Path += parts[0]
+		if parsed.RawQuery != "" {
+			parsed.RawQuery += "&" + parts[1]
+		} else {
+			parsed.RawQuery = parts[1]
+		}
+	} else {
+		parsed.Path += pathAndQuery
+	}
+	return parsed.String(), nil
 }
 
 func getJSON(ctx context.Context, method, fullURL string, dst any) error {
@@ -135,7 +166,11 @@ func getJSON(ctx context.Context, method, fullURL string, dst any) error {
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			urlErr.URL = SanitizeURL(urlErr.URL)
+		}
+		return fmt.Errorf("%s %s failed: %w", method, SanitizeURL(fullURL), err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -143,11 +178,11 @@ func getJSON(ctx context.Context, method, fullURL string, dst any) error {
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("%s %s returned %d: %s", method, fullURL, resp.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("%s %s returned %d: %s", method, SanitizeURL(fullURL), resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	if dst != nil {
 		if err := json.Unmarshal(body, dst); err != nil {
-			return fmt.Errorf("decode %s response: %w", fullURL, err)
+			return fmt.Errorf("decode %s response: %w", SanitizeURL(fullURL), err)
 		}
 	}
 	return nil

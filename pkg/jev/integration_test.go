@@ -13,17 +13,40 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/ivanvanderbyl/browser-harness/internal/chrome"
 	"github.com/ivanvanderbyl/browser-harness/pkg/cdp"
 	"github.com/ivanvanderbyl/browser-harness/pkg/harness"
 	"github.com/ivanvanderbyl/browser-harness/pkg/jev"
 )
 
-func TestRealHeadlessChromeHarnessAndJevLoop(t *testing.T) {
+func launchTestChrome(t *testing.T) (*harness.Harness, context.Context) {
+	t.Helper()
 	if _, err := chrome.FindBinary(""); err != nil {
 		t.Skipf("Chrome binary not available: %v", err)
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	t.Cleanup(cancel)
+
+	ep, err := chrome.Discover(ctx, chrome.Config{Launch: true, Headless: true})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if ep.Close != nil {
+			_ = ep.Close()
+		}
+	})
+
+	client, err := cdp.Dial(ctx, ep.WebSocketURL)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+
+	return harness.New(client), ctx
+}
+
+func TestRealHeadlessChromeHarnessAndJevLoop(t *testing.T) {
 	pageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = fmt.Fprint(w, `<!doctype html>
@@ -40,62 +63,34 @@ func TestRealHeadlessChromeHarnessAndJevLoop(t *testing.T) {
 	}))
 	defer pageSrv.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	ep, err := chrome.Discover(ctx, chrome.Config{Launch: true, Headless: true})
-	if err != nil {
-		t.Fatalf("chrome.Discover launch failed: %v", err)
-	}
-	defer func() {
-		if ep.Close != nil {
-			_ = ep.Close()
-		}
-	}()
-
-	client, err := cdp.Dial(ctx, ep.WebSocketURL)
-	if err != nil {
-		t.Fatalf("cdp.Dial failed: %v", err)
-	}
-	defer client.Close()
-
-	h := harness.New(client)
+	h, ctx := launchTestChrome(t)
 
 	info, err := h.Goto(ctx, pageSrv.URL, true)
-	if err != nil {
-		t.Fatalf("Goto failed: %v", err)
-	}
-	if info.Title != "Integration Form" {
-		t.Fatalf("unexpected title: %q", info.Title)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "Integration Form", info.Title)
 
 	snap, err := jev.SnapshotDOM(ctx, h)
-	if err != nil {
-		t.Fatalf("SnapshotDOM failed: %v", err)
-	}
-	if len(snap.Controls) < 2 {
-		t.Fatalf("expected at least 2 controls in snapshot, got %+v", snap.Controls)
-	}
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(snap.Controls), 2)
 
 	pngBytes, mimeType, err := h.Screenshot(ctx, harness.ScreenshotOptions{Format: "png", MaxWidth: 640})
-	if err != nil || mimeType != "image/png" || len(pngBytes) == 0 {
-		t.Fatalf("Screenshot failed: len=%d mime=%s err=%v", len(pngBytes), mimeType, err)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "image/png", mimeType)
+	assert.NotEmpty(t, pngBytes)
 
-	// Drive real Chrome with Agent.Run: TYPE_TEXT -> CLICK -> DONE.
 	var step atomic.Int32
 	sysSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			State struct {
-				PageText string `json:"page_text"`
-			} `json:"state"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		var req jev.SystemOneRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		stateMap, _ := req.State.(map[string]any)
+		pageText, _ := stateMap["page_text"].(string)
 
-		if strings.Contains(req.State.PageText, "Booked: London") {
+		if strings.Contains(pageText, "Booked: London") {
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"model":   "jev-latest",
-				"answers": map[string]any{"operation": map[string]any{"type": "choice", "choice": "DONE", "confidence": 0.99}},
+				"model": "jev-latest",
+				"answers": map[string]any{
+					"operation": makeChoiceAnswer(req.Questions["operation"].Criteria, "DONE"),
+				},
 			})
 			return
 		}
@@ -104,8 +99,8 @@ func TestRealHeadlessChromeHarnessAndJevLoop(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"model": "jev-latest",
 				"answers": map[string]any{
-					"operation": map[string]any{"type": "choice", "choice": "TYPE_TEXT", "confidence": 0.99},
-					"target":    map[string]any{"type": "choice", "choice": "0", "confidence": 0.99},
+					"operation":        makeChoiceAnswer(req.Questions["operation"].Criteria, "TYPE_TEXT"),
+					"type_text_target": makeChoiceAnswer(req.Questions["type_text_target"].Criteria, "1"),
 				},
 			})
 			return
@@ -113,8 +108,8 @@ func TestRealHeadlessChromeHarnessAndJevLoop(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"model": "jev-latest",
 			"answers": map[string]any{
-				"operation": map[string]any{"type": "choice", "choice": "CLICK", "confidence": 0.99},
-				"target":    map[string]any{"type": "choice", "choice": "1", "confidence": 0.99},
+				"operation":    makeChoiceAnswer(req.Questions["operation"].Criteria, "CLICK"),
+				"click_target": makeChoiceAnswer(req.Questions["click_target"].Criteria, "2"),
 			},
 		})
 	}))
@@ -130,31 +125,19 @@ func TestRealHeadlessChromeHarnessAndJevLoop(t *testing.T) {
 	defer textSrv.Close()
 
 	sysClient, err := jev.NewSystemOneClient(jev.SystemOneConfig{APIKey: "k", BaseURL: sysSrv.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	textGen, err := jev.NewOpenAITextGenerator(jev.OpenAITextConfig{APIKey: "k", BaseURL: textSrv.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	agent := jev.NewAgent(h, sysClient, textGen, jev.AgentConfig{
 		MaxSteps:    6,
 		SettleDelay: 50 * time.Millisecond,
 	})
 	res, err := agent.Run(ctx, "Book London", "")
-	if err != nil {
-		t.Fatalf("Agent.Run failed: %v", err)
-	}
-	if res.Status != "done" {
-		t.Fatalf("expected status done, got %q (%s)", res.Status, res.Reason)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "done", res.Status)
 
 	var outText string
-	if err := h.EvalInto(ctx, `document.getElementById('out').textContent`, &outText); err != nil {
-		t.Fatal(err)
-	}
-	if outText != "Booked: London" {
-		t.Fatalf("expected 'Booked: London', got %q", outText)
-	}
+	require.NoError(t, h.EvalInto(ctx, `document.getElementById('out').textContent`, &outText))
+	assert.Equal(t, "Booked: London", outText)
 }

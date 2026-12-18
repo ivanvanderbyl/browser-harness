@@ -453,9 +453,10 @@ func (s *Server) dispatch(ctx context.Context, req Request) (any, *RPCError) {
 		if err := decodeParams(req.Params, &p); err != nil {
 			return nil, err
 		}
-		sysClient, err := jev.NewSystemOneClient(jev.SystemOneConfig{
-			BaseURL: p.SystemOne,
-			Model:   p.Model,
+		decisionClient, err := jev.NewDecisionClient(jev.DecisionClientConfig{
+			Provider: p.Provider,
+			BaseURL:  p.SystemOne,
+			Model:    p.Model,
 		})
 		if err != nil {
 			return nil, &RPCError{Code: -32002, Message: err.Error()}
@@ -467,7 +468,7 @@ func (s *Server) dispatch(ctx context.Context, req Request) (any, *RPCError) {
 		}); err == nil {
 			textGen = tg
 		}
-		agent := jev.NewAgent(h, sysClient, textGen, jev.AgentConfig{
+		agent := jev.NewAgent(h, decisionClient, textGen, jev.AgentConfig{
 			MaxSteps: p.MaxSteps,
 		})
 		res, callErr := agent.Run(ctx, p.Task, p.StartURL)
@@ -493,7 +494,7 @@ func (s *Server) status() StatusInfo {
 		}
 	}
 	if s.endpoint != nil {
-		info.ChromeURL = s.endpoint.WebSocketURL
+		info.ChromeURL = cdp.SanitizeURL(s.endpoint.WebSocketURL)
 		info.ChromeSource = s.endpoint.Source
 	}
 	if s.harness != nil {

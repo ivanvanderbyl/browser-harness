@@ -73,7 +73,7 @@ func Discover(ctx context.Context, cfg Config) (*Endpoint, error) {
 	if cdpURL != "" {
 		wsURL, err := cdp.ResolveWebSocketURL(ctx, cdpURL)
 		if err != nil {
-			return nil, fmt.Errorf("resolve %s (%s): %w", source, cdpURL, err)
+			return nil, fmt.Errorf("resolve %s (%s): %w", source, cdp.SanitizeURL(cdpURL), err)
 		}
 		return &Endpoint{WebSocketURL: wsURL, Source: source}, nil
 	}

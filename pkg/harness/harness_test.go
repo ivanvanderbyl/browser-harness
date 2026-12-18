@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ivanvanderbyl/browser-harness/pkg/cdp"
 	"github.com/ivanvanderbyl/browser-harness/pkg/harness"
@@ -57,9 +59,7 @@ func startMockHarnessCDP(t *testing.T, handler func(conn *websocket.Conn, mu *sy
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
 	client, err := cdp.Dial(context.Background(), wsURL)
-	if err != nil {
-		t.Fatalf("cdp.Dial: %v", err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close() })
 	return harness.New(client)
 }
@@ -69,6 +69,19 @@ func reply(conn *websocket.Conn, mu *sync.Mutex, frame mockFrame) {
 	mu.Lock()
 	defer mu.Unlock()
 	_ = conn.Write(context.Background(), websocket.MessageText, b)
+}
+
+func makeTestPNG(t *testing.T, w, h int) (raw []byte, b64 string) {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.SetRGBA(x, y, color.RGBA{R: 255, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	require.NoError(t, png.Encode(&buf, img))
+	return buf.Bytes(), base64.StdEncoding.EncodeToString(buf.Bytes())
 }
 
 func TestTabsAttachSwitchClose(t *testing.T) {
@@ -96,10 +109,8 @@ func TestTabsAttachSwitchClose(t *testing.T) {
 				ID:     msg.ID,
 				Result: map[string]any{"sessionId": "S-" + p.TargetID},
 			})
-		case "Target.activateTarget":
+		default:
 			reply(conn, mu, mockFrame{ID: msg.ID, Result: map[string]any{}})
-		case "Target.closeTarget":
-			reply(conn, mu, mockFrame{ID: msg.ID, Result: map[string]any{"success": true}})
 		}
 	})
 
@@ -107,26 +118,17 @@ func TestTabsAttachSwitchClose(t *testing.T) {
 	defer cancel()
 
 	sess, tid, err := h.ActiveSession(ctx)
-	if err != nil {
-		t.Fatalf("ActiveSession failed: %v", err)
-	}
-	if tid != "PAGE1" || attachedTarget != "PAGE1" || sess.ID() != "S-PAGE1" {
-		t.Fatalf("expected PAGE1 (skipping devtools://), got tid=%s attached=%s sess=%s", tid, attachedTarget, sess.ID())
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "PAGE1", string(tid))
+	assert.Equal(t, "PAGE1", attachedTarget)
+	assert.Equal(t, "S-PAGE1", sess.ID())
 
-	if _, err := h.SwitchTab(ctx, "PAGE2"); err != nil {
-		t.Fatalf("SwitchTab failed: %v", err)
-	}
-	if h.ActiveTargetID() != "PAGE2" {
-		t.Fatalf("expected active PAGE2, got %s", h.ActiveTargetID())
-	}
+	_, err = h.SwitchTab(ctx, "PAGE2")
+	require.NoError(t, err)
+	assert.Equal(t, "PAGE2", string(h.ActiveTargetID()))
 
-	if err := h.CloseTab(ctx, "PAGE2"); err != nil {
-		t.Fatalf("CloseTab failed: %v", err)
-	}
-	if h.ActiveTargetID() != "" {
-		t.Fatalf("expected active target cleared after close, got %s", h.ActiveTargetID())
-	}
+	require.NoError(t, h.CloseTab(ctx, "PAGE2"))
+	assert.Empty(t, h.ActiveTargetID())
 }
 
 func TestGotoLoadRaceAndEvalException(t *testing.T) {
@@ -146,10 +148,7 @@ func TestGotoLoadRaceAndEvalException(t *testing.T) {
 			pageEnabled = true
 			reply(conn, mu, mockFrame{ID: msg.ID, Result: map[string]any{}})
 		case "Page.navigate":
-			if !pageEnabled {
-				t.Errorf("Page.navigate called before Page.enable")
-			}
-			// Emit loadEventFired immediately before/with response to test pre-subscription.
+			assert.True(t, pageEnabled, "Page.navigate called before Page.enable")
 			reply(conn, mu, mockFrame{
 				SessionID: "S1",
 				Method:    "Page.loadEventFired",
@@ -198,32 +197,17 @@ func TestGotoLoadRaceAndEvalException(t *testing.T) {
 	defer cancel()
 
 	info, err := h.Goto(ctx, "https://example.com", true)
-	if err != nil {
-		t.Fatalf("Goto failed: %v", err)
-	}
-	if info.URL != "https://example.com" || info.InteractiveCount != 3 {
-		t.Fatalf("unexpected PageInfo: %+v", info)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "https://example.com", info.URL)
+	assert.Equal(t, 3, info.InteractiveCount)
 
 	_, err = h.Eval(ctx, "throw new Error('boom')")
-	if err == nil || !strings.Contains(err.Error(), "Error: boom") {
-		t.Fatalf("expected formatted JS exception, got %v", err)
-	}
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Error: boom")
 }
 
 func TestInputDispatchAndScreenshotResize(t *testing.T) {
-	// Generate a 200x100 PNG image to test MaxWidth downscaling.
-	img := image.NewRGBA(image.Rect(0, 0, 200, 100))
-	for y := range 100 {
-		for x := range 200 {
-			img.SetRGBA(x, y, color.RGBA{R: 255, A: 255})
-		}
-	}
-	var pngBuf bytes.Buffer
-	if err := png.Encode(&pngBuf, img); err != nil {
-		t.Fatal(err)
-	}
-	encodedPNG := base64.StdEncoding.EncodeToString(pngBuf.Bytes())
+	_, encodedPNG := makeTestPNG(t, 200, 100)
 
 	var seenMethods []string
 	var seenMu sync.Mutex
@@ -258,38 +242,24 @@ func TestInputDispatchAndScreenshotResize(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := h.ClickPoint(ctx, 120, 240); err != nil {
-		t.Fatalf("ClickPoint failed: %v", err)
-	}
-	if err := h.PressKey(ctx, "Enter"); err != nil {
-		t.Fatalf("PressKey failed: %v", err)
-	}
-	if err := h.Scroll(ctx, 0, 400); err != nil {
-		t.Fatalf("Scroll failed: %v", err)
-	}
+	require.NoError(t, h.ClickPoint(ctx, 120, 240))
+	require.NoError(t, h.PressKey(ctx, "Enter"))
+	require.NoError(t, h.Scroll(ctx, 0, 400))
 
 	raw, mimeType, err := h.Screenshot(ctx, harness.ScreenshotOptions{
 		Format:   "png",
 		MaxWidth: 100,
 	})
-	if err != nil {
-		t.Fatalf("Screenshot failed: %v", err)
-	}
-	if mimeType != "image/png" {
-		t.Fatalf("expected image/png, got %s", mimeType)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "image/png", mimeType)
+
 	decoded, _, err := image.Decode(bytes.NewReader(raw))
-	if err != nil {
-		t.Fatalf("decode resized screenshot: %v", err)
-	}
-	if decoded.Bounds().Dx() != 100 || decoded.Bounds().Dy() != 50 {
-		t.Fatalf("expected resized 100x50, got %dx%d", decoded.Bounds().Dx(), decoded.Bounds().Dy())
-	}
+	require.NoError(t, err)
+	assert.Equal(t, 100, decoded.Bounds().Dx())
+	assert.Equal(t, 50, decoded.Bounds().Dy())
 
 	seenMu.Lock()
-	joined := strings.Join(seenMethods, ",")
-	seenMu.Unlock()
-	if !strings.Contains(joined, "Input.dispatchMouseEvent") || !strings.Contains(joined, "Input.dispatchKeyEvent") {
-		t.Fatalf("expected mouse and key dispatches, saw %s", joined)
-	}
+	defer seenMu.Unlock()
+	assert.Contains(t, seenMethods, "Input.dispatchMouseEvent")
+	assert.Contains(t, seenMethods, "Input.dispatchKeyEvent")
 }

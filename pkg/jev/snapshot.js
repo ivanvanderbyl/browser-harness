@@ -1,6 +1,21 @@
 (() => {
   const iw = window.innerWidth || document.documentElement.clientWidth || 0;
   const ih = window.innerHeight || document.documentElement.clientHeight || 0;
+
+  if (!window.__jevNodes) {
+    window.__jevNodes = new WeakMap();
+    window.__jevNextNodeId = 1;
+  }
+
+  function getNodeId(el) {
+    let id = window.__jevNodes.get(el);
+    if (!id) {
+      id = window.__jevNextNodeId++;
+      window.__jevNodes.set(el, id);
+    }
+    return id;
+  }
+
   const interactiveRoles = new Set([
     'button', 'link', 'textbox', 'combobox', 'checkbox', 'radio',
     'tab', 'menuitem', 'option', 'searchbox', 'switch', 'slider'
@@ -98,13 +113,68 @@
     return (el.getAttribute('title') || el.getAttribute('name') || el.getAttribute('alt') || '').trim();
   }
 
+  function visibleTextIn(rootEl) {
+    if (!rootEl) return '';
+    const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
+    const parts = [];
+    let node;
+    while ((node = walker.nextNode())) {
+      const val = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+      if (!val) continue;
+      const parent = node.parentElement;
+      if (!parent) continue;
+      const pTag = parent.tagName;
+      if (pTag === 'SCRIPT' || pTag === 'STYLE' || pTag === 'NOSCRIPT') continue;
+      const style = window.getComputedStyle(parent);
+      if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0.01) continue;
+      const r = parent.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (r.bottom <= 0 || r.right <= 0 || r.top >= ih || r.left >= iw) continue;
+      parts.push(val);
+    }
+    return parts.join(' ').slice(0, 1200);
+  }
+
+  function classifyOperations(el, tag, inputType, role, readOnly) {
+    if (tag === 'select') return ['SELECT'];
+    if (readOnly) return ['CLICK'];
+    if (tag === 'input') {
+      if (inputType === 'checkbox' || inputType === 'radio' || inputType === 'button' || inputType === 'submit' || inputType === 'reset' || inputType === 'image' || inputType === 'file') {
+        return ['CLICK'];
+      }
+      return ['TYPE_TEXT', 'CLICK'];
+    }
+    if (tag === 'textarea' || el.isContentEditable) {
+      return ['TYPE_TEXT', 'CLICK'];
+    }
+    if (role === 'textbox' || role === 'searchbox' || role === 'combobox') {
+      return ['TYPE_TEXT', 'CLICK'];
+    }
+    return ['CLICK'];
+  }
+
+  function inferRole(el, tag, inputType) {
+    const explicit = (el.getAttribute('role') || '').toLowerCase();
+    if (explicit) return explicit;
+    if (tag === 'input') {
+      if (inputType === 'checkbox') return 'checkbox';
+      if (inputType === 'radio') return 'radio';
+      if (inputType === 'button' || inputType === 'submit' || inputType === 'reset') return 'button';
+      return 'textbox';
+    }
+    if (tag === 'textarea') return 'textbox';
+    if (tag === 'button') return 'button';
+    if (tag === 'a') return 'link';
+    if (tag === 'select') return 'combobox';
+    return tag;
+  }
+
   const roots = [];
   collectRoots(document, roots);
 
   const seen = new Set();
   const controls = [];
-  const stepStamp = Date.now().toString(36);
-  let seq = 0;
+  const scopeTextMap = {};
 
   for (const root of roots) {
     const nodes = root.querySelectorAll(selector);
@@ -117,28 +187,33 @@
       const r = el.getBoundingClientRect();
       const cx = Math.min(Math.max(r.left + r.width / 2, 1), iw - 1);
       const cy = Math.min(Math.max(r.top + r.height / 2, 1), ih - 1);
-      if (isOccluded(el, cx, cy)) continue;
+      const occluded = isOccluded(el, cx, cy);
 
-      const jevId = 'j_' + stepStamp + '_' + (seq++);
+      const nodeId = getNodeId(el);
+      const jevId = 'n_' + nodeId;
       el.setAttribute('data-jev-id', jevId);
 
       const tag = el.tagName.toLowerCase();
-      const role = (el.getAttribute('role') || '').toLowerCase();
       const inputType = tag === 'input' ? (el.type || 'text').toLowerCase() : '';
+      const role = inferRole(el, tag, inputType);
+      const readOnly = !!el.readOnly || el.getAttribute('aria-readonly') === 'true';
+      const ops = classifyOperations(el, tag, inputType, role, readOnly);
+
       let val = '';
-      if ('value' in el && el.value !== undefined && el.value !== null) {
+      if (inputType === 'password') {
+        // Never expose password values in observations or fingerprints.
+        val = '';
+      } else if ('value' in el && el.value !== undefined && el.value !== null) {
         val = String(el.value);
       } else if (el.isContentEditable) {
         val = (el.innerText || '').trim();
-      }
-      if (inputType === 'password' && val) {
-        val = '***';
       }
 
       const opts = [];
       if (tag === 'select' && el.options) {
         for (let j = 0; j < el.options.length && j < 40; j++) {
           const o = el.options[j];
+          if (o.disabled) continue;
           opts.push({
             value: String(o.value || ''),
             text: String(o.text || '').trim().slice(0, 80),
@@ -147,8 +222,15 @@
         }
       }
 
+      const scopeEl = el.closest('form,[role="dialog"],dialog') || document.body;
+      const scopeKey = scopeEl ? ('s_' + getNodeId(scopeEl)) : 's_root';
+      if (!(scopeKey in scopeTextMap)) {
+        scopeTextMap[scopeKey] = visibleTextIn(scopeEl);
+      }
+
       controls.push({
-        index: controls.length,
+        index: controls.length + 1,
+        nodeId: nodeId,
         id: jevId,
         tag: tag,
         type: inputType,
@@ -158,6 +240,13 @@
         value: val.slice(0, 100),
         href: tag === 'a' ? (el.getAttribute('href') || '').slice(0, 120) : '',
         checked: !!el.checked,
+        readOnly: readOnly,
+        selected: el.getAttribute('aria-selected') === 'true',
+        expanded: el.getAttribute('aria-expanded') || '',
+        ariaControls: el.getAttribute('aria-controls') || '',
+        operations: ops,
+        occluded: occluded,
+        scopeKey: scopeKey,
         x: Math.round(cx * 10) / 10,
         y: Math.round(cy * 10) / 10,
         width: Math.round(r.width),
@@ -169,10 +258,7 @@
     if (controls.length >= 120) break;
   }
 
-  const bodyText = (document.body && document.body.innerText ? document.body.innerText : '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 600);
+  const visibleText = visibleTextIn(document.body);
 
   return {
     url: location.href,
@@ -185,7 +271,9 @@
       document.documentElement ? document.documentElement.scrollHeight : 0,
       document.body ? document.body.scrollHeight : 0
     ),
-    pageTextSnippet: bodyText,
+    pageTextSnippet: visibleText.slice(0, 600),
+    visibleText: visibleText,
+    scopeTexts: scopeTextMap,
     controls: controls
   };
 })()

@@ -130,6 +130,7 @@ type JevRunParams struct {
 	Task        string `json:"task"`
 	StartURL    string `json:"startUrl,omitempty"`
 	MaxSteps    int    `json:"maxSteps,omitempty"`
+	Provider    string `json:"provider,omitempty"`
 	SystemOne   string `json:"systemOneUrl,omitempty"`
 	Model       string `json:"model,omitempty"`
 	TextBaseURL string `json:"textBaseUrl,omitempty"`

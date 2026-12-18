@@ -686,22 +686,26 @@ func runCDPCmd(ctx context.Context, g globalOpts, args []string) error {
 func runJevCmd(ctx context.Context, g globalOpts, args []string) error {
 	fs := flag.NewFlagSet("jev", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	var startURL, model string
+	var startURL, model, provider string
 	var maxSteps int
 	fs.StringVar(&startURL, "url", "", "Starting URL to navigate to before running")
+	fs.StringVar(&provider, "provider", "auto", "Decision provider: auto, vercel, typesafe, or openrouter")
 	fs.StringVar(&model, "model", "", "Override Jev model name")
 	fs.IntVar(&maxSteps, "max-steps", 30, "Maximum Jev steps")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() == 0 {
-		return errors.New("usage: browser-harness jev [--url <url>] [--max-steps 30] <task>")
+		return errors.New("usage: browser-harness jev [--url <url>] [--provider auto|vercel|typesafe] [--max-steps 30] <task>")
 	}
 	task := strings.Join(fs.Args(), " ")
 
 	if g.direct {
 		return withDirectHarness(ctx, g, func(h *harness.Harness) error {
-			sysClient, err := jev.NewSystemOneClient(jev.SystemOneConfig{Model: model})
+			decisionClient, err := jev.NewDecisionClient(jev.DecisionClientConfig{
+				Provider: provider,
+				Model:    model,
+			})
 			if err != nil {
 				return err
 			}
@@ -709,7 +713,7 @@ func runJevCmd(ctx context.Context, g globalOpts, args []string) error {
 			if tg, err := jev.NewOpenAITextGenerator(jev.OpenAITextConfig{}); err == nil {
 				textGen = tg
 			}
-			agent := jev.NewAgent(h, sysClient, textGen, jev.AgentConfig{
+			agent := jev.NewAgent(h, decisionClient, textGen, jev.AgentConfig{
 				MaxSteps: maxSteps,
 				OnStep: func(ev jev.StepEvent) {
 					if !g.jsonOut {
@@ -738,6 +742,7 @@ func runJevCmd(ctx context.Context, g globalOpts, args []string) error {
 		Task:     task,
 		StartURL: startURL,
 		MaxSteps: maxSteps,
+		Provider: provider,
 		Model:    model,
 	}, &res); err != nil {
 		return err

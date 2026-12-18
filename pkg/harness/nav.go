@@ -2,10 +2,13 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
 	cdpc "github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/cdp/jsonv2"
+	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/page"
 
 	"github.com/ivanvanderbyl/browser-harness/pkg/cdp"
@@ -61,7 +64,6 @@ func (h *Harness) Goto(ctx context.Context, url string, waitLoad bool) (*PageInf
 	if waitLoad && loadSeq != nil {
 		for _, err := range loadSeq {
 			if err != nil {
-				// SPAs or long-polling pages may time out waiting for loadEventFired; return current info if context wasn't canceled by caller.
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
@@ -80,6 +82,144 @@ func (h *Harness) WaitLoad(ctx context.Context, timeout time.Duration) error {
 		return err
 	}
 	return waitSessionLoad(ctx, sess, timeout)
+}
+
+// WaitForElement polls for selector to exist (and optionally pass el.checkVisibility()).
+func (h *Harness) WaitForElement(ctx context.Context, selector string, visible bool, timeout time.Duration) (bool, error) {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	selJSON, err := json.Marshal(selector)
+	if err != nil {
+		return false, err
+	}
+	var expr string
+	if visible {
+		expr = fmt.Sprintf(`(() => {
+			const el = document.querySelector(%s);
+			if (!el) return false;
+			if (typeof el.checkVisibility === 'function') return el.checkVisibility();
+			const r = el.getBoundingClientRect();
+			return r.width > 0 && r.height > 0;
+		})()`, selJSON)
+	} else {
+		expr = fmt.Sprintf(`Boolean(document.querySelector(%s))`, selJSON)
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for {
+		var found bool
+		if err := h.EvalInto(waitCtx, expr, &found); err != nil {
+			if waitCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+				return false, nil
+			}
+			return false, err
+		}
+		if found {
+			return true, nil
+		}
+		select {
+		case <-time.After(50 * time.Millisecond):
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			return false, nil
+		}
+	}
+}
+
+// WaitForNetworkIdle waits until the active session has zero inflight Network requests
+// continuously for idleDuration (returning false if timeout expires first).
+func (h *Harness) WaitForNetworkIdle(ctx context.Context, idleDuration, timeout time.Duration) (bool, error) {
+	if idleDuration <= 0 {
+		idleDuration = 300 * time.Millisecond
+	}
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+
+	sess, _, err := h.ActiveSession(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	reqCh, cancelReq := sess.Subscribe(network.RequestWillBeSent.Method)
+	defer cancelReq()
+	finCh, cancelFin := sess.Subscribe(network.LoadingFinished.Method)
+	defer cancelFin()
+	failCh, cancelFail := sess.Subscribe(network.LoadingFailed.Method)
+	defer cancelFail()
+
+	if _, err := cdpc.Call(ctx, sess, network.Enable, network.EnableParams{}); err != nil {
+		return false, fmt.Errorf("Network.enable: %w", err)
+	}
+
+	inflight := make(map[network.RequestID]struct{})
+	waitCtx, cancelWait := context.WithTimeout(ctx, timeout)
+	defer cancelWait()
+
+	idleTimer := time.NewTimer(idleDuration)
+	defer idleTimer.Stop()
+
+	resetIdle := func() {
+		if !idleTimer.Stop() {
+			select {
+			case <-idleTimer.C:
+			default:
+			}
+		}
+		if len(inflight) == 0 {
+			idleTimer.Reset(idleDuration)
+		}
+	}
+
+	for {
+		select {
+		case raw, ok := <-reqCh:
+			if !ok {
+				return false, cdp.ErrClosed
+			}
+			var ev network.EventRequestWillBeSent
+			if jsonv2.Unmarshal(raw, &ev) == nil && ev.RequestID != "" {
+				inflight[ev.RequestID] = struct{}{}
+				if !idleTimer.Stop() {
+					select {
+					case <-idleTimer.C:
+					default:
+					}
+				}
+			}
+		case raw, ok := <-finCh:
+			if !ok {
+				return false, cdp.ErrClosed
+			}
+			var ev network.EventLoadingFinished
+			if jsonv2.Unmarshal(raw, &ev) == nil {
+				delete(inflight, ev.RequestID)
+				resetIdle()
+			}
+		case raw, ok := <-failCh:
+			if !ok {
+				return false, cdp.ErrClosed
+			}
+			var ev network.EventLoadingFailed
+			if jsonv2.Unmarshal(raw, &ev) == nil {
+				delete(inflight, ev.RequestID)
+				resetIdle()
+			}
+		case <-idleTimer.C:
+			if len(inflight) == 0 {
+				return true, nil
+			}
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			return false, nil
+		}
+	}
 }
 
 func waitSessionLoad(ctx context.Context, sess *cdp.Session, timeout time.Duration) error {

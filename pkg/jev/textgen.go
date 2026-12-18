@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"time"
 )
 
 const (
@@ -47,7 +46,7 @@ type OpenAITextConfig struct {
 	HTTPClient *http.Client
 }
 
-// OpenAITextGenerator calls an OpenAI-compatible /chat/completions endpoint in JSON mode.
+// OpenAITextGenerator calls an OpenAI-compatible /chat/completions endpoint (including Vercel AI Gateway) in JSON mode.
 type OpenAITextGenerator struct {
 	apiKey     string
 	endpoint   string
@@ -55,49 +54,47 @@ type OpenAITextGenerator struct {
 	httpClient *http.Client
 }
 
-// NewOpenAITextGenerator creates a TextGenerator using TEXT_MODEL_* (falling back to OPENAI_API_KEY).
+// NewOpenAITextGenerator creates a TextGenerator using TEXT_MODEL_* / OPENAI_API_KEY,
+// falling back to AI_GATEWAY_API_KEY / VERCEL_API_KEY via Vercel AI Gateway.
 func NewOpenAITextGenerator(cfg OpenAITextConfig) (*OpenAITextGenerator, error) {
-	baseURL := strings.TrimSpace(cfg.BaseURL)
-	if baseURL == "" {
-		baseURL = strings.TrimSpace(os.Getenv("TEXT_MODEL_BASE_URL"))
+	baseURL := firstNonEmpty(cfg.BaseURL, os.Getenv("TEXT_MODEL_BASE_URL"))
+	apiKey := firstNonEmpty(cfg.APIKey, os.Getenv("TEXT_MODEL_API_KEY"), os.Getenv("OPENAI_API_KEY"))
+	model := firstNonEmpty(cfg.Model, os.Getenv("TEXT_MODEL"))
+
+	usedGatewayFallback := false
+	if apiKey == "" {
+		if gwKey := firstNonEmpty(os.Getenv("AI_GATEWAY_API_KEY"), os.Getenv("VERCEL_API_KEY")); gwKey != "" {
+			apiKey = gwKey
+			usedGatewayFallback = true
+		}
 	}
+	if apiKey == "" {
+		return nil, errors.New("TEXT_MODEL_API_KEY, OPENAI_API_KEY, or AI_GATEWAY_API_KEY is required when TYPE_TEXT is used")
+	}
+
 	if baseURL == "" {
-		baseURL = DefaultTextModelBaseURL
+		if usedGatewayFallback {
+			baseURL = DefaultVercelChatBaseURL
+		} else {
+			baseURL = DefaultTextModelBaseURL
+		}
 	}
 	endpoint := strings.TrimRight(baseURL, "/")
 	if !strings.HasSuffix(endpoint, "/chat/completions") {
 		endpoint += "/chat/completions"
 	}
 
-	apiKey := strings.TrimSpace(cfg.APIKey)
-	if apiKey == "" {
-		apiKey = strings.TrimSpace(os.Getenv("TEXT_MODEL_API_KEY"))
-	}
-	if apiKey == "" {
-		apiKey = strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
-	}
-	if apiKey == "" {
-		return nil, errors.New("TEXT_MODEL_API_KEY or OPENAI_API_KEY is required when TYPE_TEXT is used")
-	}
-
-	model := strings.TrimSpace(cfg.Model)
 	if model == "" {
-		model = strings.TrimSpace(os.Getenv("TEXT_MODEL"))
-	}
-	if model == "" {
-		model = DefaultTextModel
+		if strings.Contains(endpoint, "ai-gateway.vercel.sh") {
+			model = DefaultVercelTextModel
+		} else {
+			model = DefaultTextModel
+		}
 	}
 
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{
-			Timeout: 20 * time.Second,
-			Transport: &http.Transport{
-				ForceAttemptHTTP2:   true,
-				MaxIdleConnsPerHost: 8,
-				IdleConnTimeout:     90 * time.Second,
-			},
-		}
+		httpClient = defaultKeepAliveHTTPClient()
 	}
 
 	return &OpenAITextGenerator{
@@ -108,8 +105,11 @@ func NewOpenAITextGenerator(cfg OpenAITextConfig) (*OpenAITextGenerator, error) 
 	}, nil
 }
 
-// GenerateText requests JSON {"text": "...", "press_enter": bool} from the text model.
+// GenerateText requests strict JSON {"text": "...", "press_enter": bool} from the text model.
 func (g *OpenAITextGenerator) GenerateText(ctx context.Context, req TextRequest) (*TextResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var hist strings.Builder
 	for _, h := range req.History {
 		fmt.Fprintf(&hist, "- step %d: %s", h.Step, h.Operation)
@@ -191,15 +191,46 @@ func (g *OpenAITextGenerator) GenerateText(ctx context.Context, req TextRequest)
 		return nil, fmt.Errorf("decode textgen completion: %w", err)
 	}
 	if len(completion.Choices) == 0 {
-		return nil, errors.New("textgen returned no choices")
+		return nil, errors.New("textgen returned no choices: nothing typed")
 	}
 
-	content := cleanJSONFence(completion.Choices[0].Message.Content)
-	var out TextResult
-	if err := json.Unmarshal([]byte(content), &out); err != nil {
-		return nil, fmt.Errorf("decode textgen JSON %q: %w", content, err)
+	return ParseStrictTextResult(completion.Choices[0].Message.Content)
+}
+
+// ParseStrictTextResult validates that the text model returned strict JSON with a non-null string text field and no unknown keys.
+func ParseStrictTextResult(rawContent string) (*TextResult, error) {
+	cleaned := cleanJSONFence(rawContent)
+	if !strings.HasPrefix(cleaned, "{") || !strings.HasSuffix(cleaned, "}") {
+		return nil, fmt.Errorf("invalid text helper output (nothing typed): expected JSON object, got %q", rawContent)
 	}
-	return &out, nil
+
+	type rawTextPayload struct {
+		Text       *string `json:"text"`
+		PressEnter *bool   `json:"press_enter"`
+	}
+
+	dec := json.NewDecoder(strings.NewReader(cleaned))
+	dec.DisallowUnknownFields()
+
+	var parsed rawTextPayload
+	if err := dec.Decode(&parsed); err != nil {
+		return nil, fmt.Errorf("invalid text helper JSON (nothing typed): %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, fmt.Errorf("invalid text helper JSON trailing data (nothing typed)")
+	}
+	if parsed.Text == nil {
+		return nil, fmt.Errorf("invalid text helper output (nothing typed): text field must be a non-null string")
+	}
+	pressEnter := false
+	if parsed.PressEnter != nil {
+		pressEnter = *parsed.PressEnter
+	}
+	return &TextResult{
+		Text:       *parsed.Text,
+		PressEnter: pressEnter,
+	}, nil
 }
 
 func cleanJSONFence(s string) string {

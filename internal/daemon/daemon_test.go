@@ -9,10 +9,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ivanvanderbyl/browser-harness/internal/chrome"
 	"github.com/ivanvanderbyl/browser-harness/internal/daemon"
@@ -27,14 +30,20 @@ type mockFrame struct {
 	Result    any             `json:"result,omitempty"`
 }
 
-func startMockCDPServer(t *testing.T) string {
+func startMockCDPServer(t *testing.T, onMethod func(method string)) (string, func()) {
 	t.Helper()
+	var connsMu sync.Mutex
+	var activeConns []*websocket.Conn
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
 		}
 		conn.SetReadLimit(128 << 20)
+		connsMu.Lock()
+		activeConns = append(activeConns, conn)
+		connsMu.Unlock()
 		defer conn.CloseNow()
 
 		var mu sync.Mutex
@@ -53,6 +62,9 @@ func startMockCDPServer(t *testing.T) string {
 			var msg mockFrame
 			if err := json.Unmarshal(data, &msg); err != nil {
 				continue
+			}
+			if onMethod != nil {
+				onMethod(msg.Method)
 			}
 			switch msg.Method {
 			case "Target.getTargets":
@@ -95,37 +107,39 @@ func startMockCDPServer(t *testing.T) string {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	return "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	dropAll := func() {
+		connsMu.Lock()
+		defer connsMu.Unlock()
+		for _, c := range activeConns {
+			_ = c.CloseNow()
+		}
+	}
+	return "ws" + strings.TrimPrefix(srv.URL, "http"), dropAll
 }
 
-func TestDaemonLifecyclePersistenceParallelAndShutdown(t *testing.T) {
-	wsURL := startMockCDPServer(t)
-	// Use short /tmp dir so Unix socket path stays under macOS 104-byte sun_path limit.
+func startTestDaemon(t *testing.T, discover func(context.Context, chrome.Config) (*chrome.Endpoint, error)) (string, *daemon.Server, <-chan error) {
+	t.Helper()
 	dir, err := os.MkdirTemp("", "bh-*")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	sockPath := filepath.Join(dir, "d.sock")
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	srv := daemon.NewServer(daemon.ServerConfig{
-		SocketPath:  sockPath,
-		IdleTimeout: 5 * time.Minute,
-		DiscoverFunc: func(context.Context, chrome.Config) (*chrome.Endpoint, error) {
-			return &chrome.Endpoint{WebSocketURL: wsURL, Source: "mock"}, nil
-		},
+		SocketPath:   sockPath,
+		IdleTimeout:  5 * time.Minute,
+		DiscoverFunc: discover,
 	})
-
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- srv.Start(ctx)
+		errCh <- srv.Start(context.Background())
 	}()
+	t.Cleanup(srv.Shutdown)
+	return sockPath, srv, errCh
+}
 
-	// Wait until socket is ready.
-	var c1 *daemon.Client
+func dialWhenReady(t *testing.T, ctx context.Context, sockPath string, errCh <-chan error) *daemon.Client {
+	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
@@ -133,47 +147,51 @@ func TestDaemonLifecyclePersistenceParallelAndShutdown(t *testing.T) {
 			t.Fatalf("daemon Start failed early: %v", err)
 		default:
 		}
-		var err error
-		c1, err = daemon.Dial(ctx, sockPath)
+		c, err := daemon.Dial(ctx, sockPath)
 		if err == nil {
-			break
+			return c
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if c1 == nil {
-		t.Fatalf("failed to connect to daemon at %s", sockPath)
-	}
+	t.Fatalf("failed to connect to daemon at %s", sockPath)
+	return nil
+}
+
+func TestDaemonLifecyclePersistenceParallelAndShutdownClosesNoTabs(t *testing.T) {
+	var closeTargetCalled atomic.Bool
+	wsURL, _ := startMockCDPServer(t, func(method string) {
+		if method == "Target.closeTarget" {
+			closeTargetCalled.Store(true)
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	sockPath, _, errCh := startTestDaemon(t, func(context.Context, chrome.Config) (*chrome.Endpoint, error) {
+		return &chrome.Endpoint{WebSocketURL: wsURL + "?token=secret-token", Source: "mock"}, nil
+	})
+
+	c1 := dialWhenReady(t, ctx, sockPath, errCh)
 	defer c1.Close()
 
-	// Second daemon on same socket must fail lock acquisition.
+	// Duplicate daemon on same socket must fail lock acquisition.
 	dupSrv := daemon.NewServer(daemon.ServerConfig{SocketPath: sockPath})
-	if err := dupSrv.Start(ctx); err == nil {
-		t.Fatalf("expected duplicate daemon Start to fail lock acquisition")
-	}
+	require.Error(t, dupSrv.Start(ctx))
 
-	// Switch tab on connection 1.
 	var switched harness.TabInfo
-	if err := c1.Call(ctx, "tabs.switch", daemon.TargetIDParams{TargetID: "TAB2"}, &switched); err != nil {
-		t.Fatalf("tabs.switch failed: %v", err)
-	}
-	if switched.TargetID != "TAB2" {
-		t.Fatalf("expected TAB2, got %+v", switched)
-	}
+	require.NoError(t, c1.Call(ctx, "tabs.switch", daemon.TargetIDParams{TargetID: "TAB2"}, &switched))
+	assert.Equal(t, "TAB2", switched.TargetID)
 
-	// Verify persistence on connection 2 + parallel calls.
 	c2, err := daemon.Dial(ctx, sockPath)
-	if err != nil {
-		t.Fatalf("second Dial failed: %v", err)
-	}
+	require.NoError(t, err)
 	defer c2.Close()
 
 	var status daemon.StatusInfo
-	if err := c2.Call(ctx, "status", nil, &status); err != nil {
-		t.Fatalf("status failed: %v", err)
-	}
-	if !status.Connected || status.ActiveTargetID != "TAB2" {
-		t.Fatalf("expected connected TAB2 across separate client connections, got %+v", status)
-	}
+	require.NoError(t, c2.Call(ctx, "status", nil, &status))
+	assert.True(t, status.Connected)
+	assert.Equal(t, "TAB2", status.ActiveTargetID)
+	assert.NotContains(t, status.ChromeURL, "secret-token", "status must sanitize auth query tokens")
 
 	// Parallel cdp.send + page.info calls.
 	var wg sync.WaitGroup
@@ -212,26 +230,47 @@ func TestDaemonLifecyclePersistenceParallelAndShutdown(t *testing.T) {
 	wg.Wait()
 	close(errs)
 	for err := range errs {
-		t.Fatal(err)
+		require.NoError(t, err)
 	}
 
-	// Clean shutdown removes socket and PID files.
-	if err := c2.Call(ctx, "shutdown", nil, nil); err != nil {
-		t.Fatalf("shutdown call failed: %v", err)
-	}
+	require.NoError(t, c2.Call(ctx, "shutdown", nil, nil))
 	select {
 	case err := <-errCh:
-		if err != nil {
-			t.Fatalf("srv.Start returned error: %v", err)
-		}
+		require.NoError(t, err)
 	case <-time.After(3 * time.Second):
 		t.Fatal("daemon did not exit after shutdown")
 	}
 
-	if _, err := os.Stat(sockPath); !os.IsNotExist(err) {
-		t.Fatalf("expected socket %s to be removed on shutdown, err=%v", sockPath, err)
-	}
-	if _, err := os.Stat(sockPath + ".pid"); !os.IsNotExist(err) {
-		t.Fatalf("expected pid file to be removed on shutdown, err=%v", err)
-	}
+	assert.False(t, closeTargetCalled.Load(), "shutdown must never close user browser tabs")
+	_, err = os.Stat(sockPath)
+	assert.True(t, os.IsNotExist(err))
+	_, err = os.Stat(sockPath + ".pid")
+	assert.True(t, os.IsNotExist(err))
+}
+
+func TestDaemonReconnectsAfterBrowserDrop(t *testing.T) {
+	wsURL, dropAll := startMockCDPServer(t, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var discoverCalls atomic.Int32
+	sockPath, _, errCh := startTestDaemon(t, func(context.Context, chrome.Config) (*chrome.Endpoint, error) {
+		discoverCalls.Add(1)
+		return &chrome.Endpoint{WebSocketURL: wsURL, Source: "mock"}, nil
+	})
+
+	cli := dialWhenReady(t, ctx, sockPath, errCh)
+	defer cli.Close()
+
+	var info harness.PageInfo
+	require.NoError(t, cli.Call(ctx, "page.info", nil, &info))
+	assert.Equal(t, int32(1), discoverCalls.Load())
+
+	// Drop the underlying browser WebSocket connection.
+	dropAll()
+	time.Sleep(50 * time.Millisecond)
+
+	// Next call must automatically re-discover and reconnect.
+	require.NoError(t, cli.Call(ctx, "page.info", nil, &info))
+	assert.Equal(t, int32(2), discoverCalls.Load())
 }

@@ -164,6 +164,7 @@ type jevRunInput struct {
 	Task     string `json:"task" jsonschema:"Natural language browser task for Jev ultrafast agent"`
 	StartURL string `json:"start_url,omitempty" jsonschema:"Optional starting URL to navigate to before running"`
 	MaxSteps int    `json:"max_steps,omitempty" jsonschema:"Maximum Jev decision steps (default 30)"`
+	Provider string `json:"provider,omitempty" jsonschema:"Decision provider: auto (default), vercel, typesafe, or openrouter"`
 }
 
 func registerTools(srv *mcp.Server, backend Backend) {
@@ -180,32 +181,32 @@ func registerTools(srv *mcp.Server, backend Backend) {
 		case "list":
 			var tabs []harness.TabInfo
 			if err := backend.Call(ctx, "tabs.list", nil, &tabs); err != nil {
-				return nil, nil, err
+				return toolError(err)
 			}
 			out = tabs
 		case "new":
 			var tab harness.TabInfo
 			if err := backend.Call(ctx, "tabs.new", daemon.URLParams{URL: in.URL}, &tab); err != nil {
-				return nil, nil, err
+				return toolError(err)
 			}
 			out = tab
 		case "switch":
 			if in.TargetID == "" {
-				return nil, nil, fmt.Errorf("target_id is required for action=switch")
+				return toolError(fmt.Errorf("target_id is required for action=switch"))
 			}
 			var tab harness.TabInfo
 			if err := backend.Call(ctx, "tabs.switch", daemon.TargetIDParams{TargetID: in.TargetID}, &tab); err != nil {
-				return nil, nil, err
+				return toolError(err)
 			}
 			out = tab
 		case "close":
 			var res map[string]any
 			if err := backend.Call(ctx, "tabs.close", daemon.TargetIDParams{TargetID: in.TargetID}, &res); err != nil {
-				return nil, nil, err
+				return toolError(err)
 			}
 			out = res
 		default:
-			return nil, nil, fmt.Errorf("unsupported tabs action %q", in.Action)
+			return toolError(fmt.Errorf("unsupported tabs action %q", in.Action))
 		}
 		return jsonTextResult(out)
 	})
@@ -220,7 +221,7 @@ func registerTools(srv *mcp.Server, backend Backend) {
 		}
 		var info harness.PageInfo
 		if err := backend.Call(ctx, "page.goto", daemon.URLParams{URL: in.URL, WaitLoad: waitLoad}, &info); err != nil {
-			return nil, nil, err
+			return toolError(err)
 		}
 		return jsonTextResult(info)
 	})
@@ -231,7 +232,7 @@ func registerTools(srv *mcp.Server, backend Backend) {
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ emptyInput) (*mcp.CallToolResult, any, error) {
 		var info harness.PageInfo
 		if err := backend.Call(ctx, "page.info", nil, &info); err != nil {
-			return nil, nil, err
+			return toolError(err)
 		}
 		return jsonTextResult(info)
 	})
@@ -246,7 +247,7 @@ func registerTools(srv *mcp.Server, backend Backend) {
 			X:        in.X,
 			Y:        in.Y,
 		}, &res); err != nil {
-			return nil, nil, err
+			return toolError(err)
 		}
 		return jsonTextResult(res)
 	})
@@ -262,16 +263,16 @@ func registerTools(srv *mcp.Server, backend Backend) {
 				Text:     in.Text,
 				Clear:    in.Clear,
 			}, &res); err != nil {
-				return nil, nil, err
+				return toolError(err)
 			}
 		} else {
 			if err := backend.Call(ctx, "input.type", daemon.TypeParams{Text: in.Text}, &res); err != nil {
-				return nil, nil, err
+				return toolError(err)
 			}
 		}
 		if in.PressEnter {
 			if err := backend.Call(ctx, "input.key", daemon.KeyParams{Key: "Enter"}, &res); err != nil {
-				return nil, nil, err
+				return toolError(err)
 			}
 		}
 		return jsonTextResult(res)
@@ -283,7 +284,7 @@ func registerTools(srv *mcp.Server, backend Backend) {
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in pressKeyInput) (*mcp.CallToolResult, any, error) {
 		var res map[string]any
 		if err := backend.Call(ctx, "input.key", daemon.KeyParams{Key: in.Key}, &res); err != nil {
-			return nil, nil, err
+			return toolError(err)
 		}
 		return jsonTextResult(res)
 	})
@@ -294,7 +295,7 @@ func registerTools(srv *mcp.Server, backend Backend) {
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in scrollInput) (*mcp.CallToolResult, any, error) {
 		var res map[string]any
 		if err := backend.Call(ctx, "input.scroll", daemon.ScrollParams{DeltaX: in.DeltaX, DeltaY: in.DeltaY}, &res); err != nil {
-			return nil, nil, err
+			return toolError(err)
 		}
 		return jsonTextResult(res)
 	})
@@ -307,7 +308,7 @@ func registerTools(srv *mcp.Server, backend Backend) {
 			Value json.RawMessage `json:"value"`
 		}
 		if err := backend.Call(ctx, "page.eval", daemon.EvalParams{Expression: in.Expression}, &res); err != nil {
-			return nil, nil, err
+			return toolError(err)
 		}
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: string(res.Value)}},
@@ -325,11 +326,11 @@ func registerTools(srv *mcp.Server, backend Backend) {
 			FullPage: in.FullPage,
 			MaxWidth: in.MaxWidth,
 		}, &res); err != nil {
-			return nil, nil, err
+			return toolError(err)
 		}
 		rawBytes, err := base64.StdEncoding.DecodeString(res.DataBase64)
 		if err != nil {
-			return nil, nil, fmt.Errorf("decode screenshot bytes: %w", err)
+			return toolError(fmt.Errorf("decode screenshot bytes: %w", err))
 		}
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{
@@ -352,7 +353,7 @@ func registerTools(srv *mcp.Server, backend Backend) {
 		if in.Params != nil {
 			b, err := json.Marshal(in.Params)
 			if err != nil {
-				return nil, nil, err
+				return toolError(err)
 			}
 			rawParams = b
 		}
@@ -364,7 +365,7 @@ func registerTools(srv *mcp.Server, backend Backend) {
 			Method:   in.Method,
 			Params:   rawParams,
 		}, &res); err != nil {
-			return nil, nil, err
+			return toolError(err)
 		}
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: string(res.Result)}},
@@ -373,24 +374,32 @@ func registerTools(srv *mcp.Server, backend Backend) {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "browser_jev_run",
-		Description: "Run the ultrafast Jev (System One) DOM-table web agent for a multi-step browser task without screenshots.",
+		Description: "Run the ultrafast Jev (System One / Vercel AI Gateway) DOM-table web agent for a multi-step browser task without screenshots.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in jevRunInput) (*mcp.CallToolResult, any, error) {
 		var res jev.RunResult
 		if err := backend.Call(ctx, "jev.run", daemon.JevRunParams{
 			Task:     in.Task,
 			StartURL: in.StartURL,
 			MaxSteps: in.MaxSteps,
+			Provider: in.Provider,
 		}, &res); err != nil {
-			return nil, nil, err
+			return toolError(err)
 		}
 		return jsonTextResult(res)
 	})
 }
 
+func toolError(err error) (*mcp.CallToolResult, any, error) {
+	return &mcp.CallToolResult{
+		IsError: true,
+		Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}},
+	}, nil, nil
+}
+
 func jsonTextResult(v any) (*mcp.CallToolResult, any, error) {
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
-		return nil, nil, err
+		return toolError(err)
 	}
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},

@@ -8,6 +8,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -131,7 +133,7 @@ func Dial(ctx context.Context, wsURL string, opts ...DialOption) (*Client, error
 	}
 	conn, _, err := websocket.Dial(ctx, wsURL, dialOpts)
 	if err != nil {
-		return nil, fmt.Errorf("dial cdp %s: %w", wsURL, err)
+		return nil, redactDialError(wsURL, err)
 	}
 	conn.SetReadLimit(cfg.readLimit)
 
@@ -337,6 +339,22 @@ func (c *Client) shutdown(cause error) {
 		c.hub.closeAll()
 		close(c.done)
 	})
+}
+
+func redactDialError(wsURL string, err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("dial cdp %s: %w", SanitizeURL(wsURL), err)
+	}
+	msg := err.Error()
+	if parsed, pErr := url.Parse(wsURL); pErr == nil {
+		if parsed.RawQuery != "" {
+			msg = strings.ReplaceAll(msg, "?"+parsed.RawQuery, "")
+		}
+		if parsed.User != nil {
+			msg = strings.ReplaceAll(msg, parsed.User.String()+"@", "")
+		}
+	}
+	return fmt.Errorf("dial cdp %s: %s", SanitizeURL(wsURL), msg)
 }
 
 func (c *Client) setCloseErr(err error) {

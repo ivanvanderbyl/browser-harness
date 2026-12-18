@@ -18,6 +18,8 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ivanvanderbyl/browser-harness/internal/chrome"
 	"github.com/ivanvanderbyl/browser-harness/internal/daemon"
@@ -31,6 +33,7 @@ type mockFrame struct {
 	Method    string          `json:"method,omitempty"`
 	Params    json.RawMessage `json:"params,omitempty"`
 	Result    any             `json:"result,omitempty"`
+	Error     any             `json:"error,omitempty"`
 }
 
 func startMockCDPForMCP(t *testing.T, encodedPNG string) string {
@@ -88,6 +91,7 @@ func startMockCDPForMCP(t *testing.T, encodedPNG string) string {
 									"title":          "MCP Page",
 									"viewportWidth":  1280,
 									"viewportHeight": 720,
+									"visibleText":    "MCP Page",
 									"controls":       []any{},
 								},
 							},
@@ -114,6 +118,8 @@ func startMockCDPForMCP(t *testing.T, encodedPNG string) string {
 				send(mockFrame{ID: msg.ID, Result: map[string]any{"data": encodedPNG}})
 			case "Custom.echo":
 				send(mockFrame{ID: msg.ID, Result: map[string]any{"ok": true, "method": "Custom.echo"}})
+			case "Bad.method":
+				send(mockFrame{ID: msg.ID, Error: map[string]any{"code": -32601, "message": "method not found"}})
 			default:
 				send(mockFrame{ID: msg.ID, Result: map[string]any{}})
 			}
@@ -127,19 +133,32 @@ func TestMCPServerEndToEndOverInMemoryTransport(t *testing.T) {
 	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
 	img.SetRGBA(0, 0, color.RGBA{G: 200, A: 255})
 	var pngBuf bytes.Buffer
-	if err := png.Encode(&pngBuf, img); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, png.Encode(&pngBuf, img))
 	encodedPNG := jsonBase64(t, pngBuf.Bytes())
 
 	wsURL := startMockCDPForMCP(t, encodedPNG)
 
-	// Mock System One server for browser_jev_run.
+	// Mock System One server for browser_jev_run (must return valid probabilities matching operation keys).
 	sysSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req jev.SystemOneRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		probs := make(map[string]float64, len(req.Questions["operation"].Criteria))
+		for k := range req.Questions["operation"].Criteria {
+			if k == "DONE" {
+				probs[k] = 1.0
+			} else {
+				probs[k] = 0.0
+			}
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"model": "jev-latest",
 			"answers": map[string]any{
-				"operation": map[string]any{"type": "choice", "choice": "DONE", "confidence": 0.99},
+				"operation": map[string]any{
+					"type":          "choice",
+					"choice":        "DONE",
+					"confidence":    0.99,
+					"probabilities": probs,
+				},
 			},
 		})
 	}))
@@ -147,11 +166,8 @@ func TestMCPServerEndToEndOverInMemoryTransport(t *testing.T) {
 	t.Setenv("TYPESAFE_API_KEY", "test-key")
 	t.Setenv("TYPESAFE_BASE_URL", sysSrv.URL)
 
-	// Start real daemon on short temp socket path.
 	dir, err := os.MkdirTemp("", "bh-mcp-*")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	sockPath := filepath.Join(dir, "d.sock")
 
@@ -175,99 +191,84 @@ func TestMCPServerEndToEndOverInMemoryTransport(t *testing.T) {
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if dClient == nil {
-		t.Fatalf("failed to dial daemon: %v", err)
-	}
+	require.NotNil(t, dClient)
 	defer dClient.Close()
 
 	mcpSrv := mcpserver.NewServer(dClient, "test")
 	t1, t2 := mcp.NewInMemoryTransports()
 
 	srvSession, err := mcpSrv.Connect(ctx, t1, nil)
-	if err != nil {
-		t.Fatalf("mcp server Connect: %v", err)
-	}
+	require.NoError(t, err)
 	defer srvSession.Close()
 
 	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
 	cliSession, err := mcpClient.Connect(ctx, t2, nil)
-	if err != nil {
-		t.Fatalf("mcp client Connect: %v", err)
-	}
+	require.NoError(t, err)
 	defer cliSession.Close()
 
 	toolsRes, err := cliSession.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatalf("ListTools failed: %v", err)
-	}
-	if len(toolsRes.Tools) != 11 {
-		t.Fatalf("expected 11 tools, got %d", len(toolsRes.Tools))
-	}
+	require.NoError(t, err)
+	assert.Len(t, toolsRes.Tools, 11)
 
 	// 1. browser_page_info
 	infoRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{Name: "browser_page_info"})
-	if err != nil || infoRes.IsError {
-		t.Fatalf("browser_page_info failed: res=%+v err=%v", infoRes, err)
-	}
-	txt := infoRes.Content[0].(*mcp.TextContent).Text
-	if !strings.Contains(txt, "https://mcp.test") {
-		t.Fatalf("unexpected page info text: %s", txt)
-	}
+	require.NoError(t, err)
+	assert.False(t, infoRes.IsError)
+	assert.Contains(t, infoRes.Content[0].(*mcp.TextContent).Text, "https://mcp.test")
 
 	// 2. browser_cdp
 	cdpRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "browser_cdp",
 		Arguments: map[string]any{"method": "Custom.echo"},
 	})
-	if err != nil || cdpRes.IsError {
-		t.Fatalf("browser_cdp failed: res=%+v err=%v", cdpRes, err)
-	}
-	if !strings.Contains(cdpRes.Content[0].(*mcp.TextContent).Text, "Custom.echo") {
-		t.Fatalf("unexpected browser_cdp text: %s", cdpRes.Content[0].(*mcp.TextContent).Text)
-	}
+	require.NoError(t, err)
+	assert.False(t, cdpRes.IsError)
+	assert.Contains(t, cdpRes.Content[0].(*mcp.TextContent).Text, "Custom.echo")
 
 	// 3. browser_screenshot -> ImageContent has valid PNG bytes
 	shotRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "browser_screenshot",
 		Arguments: map[string]any{"format": "png"},
 	})
-	if err != nil || shotRes.IsError {
-		t.Fatalf("browser_screenshot failed: res=%+v err=%v", shotRes, err)
-	}
+	require.NoError(t, err)
+	assert.False(t, shotRes.IsError)
 	imgContent, ok := shotRes.Content[0].(*mcp.ImageContent)
-	if !ok || imgContent.MIMEType != "image/png" {
-		t.Fatalf("expected ImageContent image/png, got %T (%+v)", shotRes.Content[0], shotRes.Content[0])
-	}
-	if _, _, err := image.Decode(bytes.NewReader(imgContent.Data)); err != nil {
-		t.Fatalf("ImageContent.Data is not a valid PNG: %v", err)
-	}
+	require.True(t, ok)
+	assert.Equal(t, "image/png", imgContent.MIMEType)
+	_, _, err = image.Decode(bytes.NewReader(imgContent.Data))
+	require.NoError(t, err)
 
 	// 4. browser_jev_run
 	jevRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "browser_jev_run",
 		Arguments: map[string]any{"task": "Verify page loaded"},
 	})
-	if err != nil || jevRes.IsError {
-		t.Fatalf("browser_jev_run failed: res=%+v err=%v", jevRes, err)
-	}
+	require.NoError(t, err)
+	assert.False(t, jevRes.IsError)
 	var runOut jev.RunResult
-	if err := json.Unmarshal([]byte(jevRes.Content[0].(*mcp.TextContent).Text), &runOut); err != nil {
-		t.Fatalf("decode jev RunResult: %v", err)
-	}
-	if runOut.Status != "done" {
-		t.Fatalf("expected jev status done, got %q", runOut.Status)
-	}
+	require.NoError(t, json.Unmarshal([]byte(jevRes.Content[0].(*mcp.TextContent).Text), &runOut))
+	assert.Equal(t, "done", runOut.Status)
+
+	// 5. Helper failure returns MCP tool error (IsError: true) and keeps session healthy.
+	errRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "browser_cdp",
+		Arguments: map[string]any{"method": "Bad.method"},
+	})
+	require.NoError(t, err)
+	assert.True(t, errRes.IsError)
+	assert.Contains(t, errRes.Content[0].(*mcp.TextContent).Text, "method not found")
+
+	// Session remains operational after tool error.
+	infoAfter, err := cliSession.CallTool(ctx, &mcp.CallToolParams{Name: "browser_page_info"})
+	require.NoError(t, err)
+	assert.False(t, infoAfter.IsError)
 }
 
 func jsonBase64(t *testing.T, b []byte) string {
 	t.Helper()
 	raw, err := json.Marshal(b)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var s string
-	if err := json.Unmarshal(raw, &s); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(raw, &s))
 	return s
 }

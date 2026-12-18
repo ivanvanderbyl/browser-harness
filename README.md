@@ -62,7 +62,19 @@ browser-harness cdp Page.reload '{"ignoreCache":true}'
 
 ## Jev Ultrafast Agent
 
-Set your TypeSafe AI key (and a text-model key if typing into inputs is needed):
+Supports both **Vercel AI Gateway** (`https://ai-gateway.vercel.sh/v1/decisions` or `/typesafe/v1/systemone`) and direct **TypeSafe AI** (`https://api.typesafe.ai/v1/systemone`).
+
+### Option A: Vercel AI Gateway (recommended)
+
+```bash
+export AI_GATEWAY_API_KEY="..."           # or VERCEL_API_KEY
+# Uses https://ai-gateway.vercel.sh/v1/decisions (typesafe-ai/jev)
+# and https://ai-gateway.vercel.sh/v1/chat/completions (openai/gpt-4o-mini) automatically.
+
+browser-harness jev --url https://www.google.com/travel/flights "Search flights from Zurich to London"
+```
+
+### Option B: Direct TypeSafe AI + OpenAI
 
 ```bash
 export TYPESAFE_API_KEY="ts_..."
@@ -73,7 +85,7 @@ export TEXT_MODEL_API_KEY="sk-..."         # or OPENAI_API_KEY
 # export TEXT_MODEL_BASE_URL="https://api.openai.com/v1"
 # export TEXT_MODEL="gpt-4o-mini"
 
-browser-harness jev --url https://www.google.com/travel/flights "Search flights from Zurich to London"
+browser-harness jev --provider typesafe --url https://www.google.com/travel/flights "Search flights from Zurich to London"
 ```
 
 ## MCP Server Configuration
